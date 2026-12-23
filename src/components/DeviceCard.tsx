@@ -8,9 +8,10 @@ import {
   TransferStats,
   SavedItem,
   SaveMode,
-  ZIP_MEMORY_WARN_BYTES,
+  LARGE_DOWNLOAD_WARN_BYTES,
 } from "@/lib/fileTransfer";
-import { WebRTCConnection, ChunkData } from "@/lib/webrtc";
+import { ChunkData } from "@/lib/webrtc";
+import { Peer } from "@/lib/peerManager";
 import {
   FluxFile,
   formatBytes,
@@ -21,14 +22,7 @@ import {
   supportsFileSystemAccess,
 } from "@/lib/fileUtils";
 
-interface PeerData {
-  id: string;
-  name: string;
-  deviceType: string;
-  rtcState: 'connecting' | 'connected' | 'failed';
-  rtc?: WebRTCConnection;
-  activeStatus?: string;
-}
+export type CardStatus = 'idle' | 'error' | 'incoming_req' | 'sending' | 'receiving' | 'done';
 
 export interface BroadcastRequest {
   token: number;
@@ -36,11 +30,16 @@ export interface BroadcastRequest {
 }
 
 interface DeviceCardProps {
-  peer: PeerData;
-  onStatusChange: (status: string) => void;
+  peer: Peer;
+  status: CardStatus;
+  onStatusChange: (status: CardStatus) => void;
   onRetryConnection: () => void;
+  onFileSaved: (item: SavedItem) => void;
   broadcast?: BroadcastRequest | null;
 }
+
+/** Past this many files, separate downloads are more trouble than one ZIP. */
+const MAX_SEPARATE_FILES = 20;
 
 type Notice = { kind: 'error' | 'info' | 'success'; text: string };
 
@@ -127,7 +126,14 @@ function TransferRow({
         </div>
       </div>
 
-      <div className="w-full h-2 bg-black/40 rounded-full overflow-hidden border border-white/5">
+      <div
+        role="progressbar"
+        aria-label={title}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={indeterminate ? undefined : Math.round(progress)}
+        className="w-full h-2 bg-black/40 rounded-full overflow-hidden border border-white/5"
+      >
         {indeterminate ? (
           <div className={`h-full w-1/3 ${themeBg} ${themeShadow} rounded-full animate-flux-indeterminate`} />
         ) : (
@@ -141,14 +147,13 @@ function TransferRow({
   );
 }
 
-export default function DeviceCard({ peer, onStatusChange, onRetryConnection, broadcast }: DeviceCardProps) {
+export default function DeviceCard({ peer, status, onStatusChange, onRetryConnection, onFileSaved, broadcast }: DeviceCardProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPreparing, setIsPreparing] = useState(false);
   const [sendStats, setSendStats] = useState<TransferStats | null>(null);
   const [recvStats, setRecvStats] = useState<TransferStats | null>(null);
   const [incomingReq, setIncomingReq] = useState<IncomingRequest | null>(null);
   const [isAccepting, setIsAccepting] = useState(false);
-  const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -160,24 +165,22 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
   const lastBroadcastRef = useRef(broadcast?.token ?? 0);
   const dragDepthRef = useRef(0);
 
-  const { name, deviceType, rtcState, rtc } = peer;
-  const [canPickFolder, setCanPickFolder] = useState(true);
-
-  useEffect(() => { setCanPickFolder(supportsDirectoryInput()); }, []);
+  const { name, deviceType, state, rtc } = peer;
+  // Cards only exist once the room is live, so this never runs on the server.
+  const [canPickFolder] = useState(supportsDirectoryInput);
 
   // ── Report a single derived status upward (drives the room-wide theme) ──
-  const statusCallbackRef = useRef(onStatusChange);
-  statusCallbackRef.current = onStatusChange;
+  const callbacksRef = useRef({ onStatusChange, onFileSaved });
+  useEffect(() => { callbacksRef.current = { onStatusChange, onFileSaved }; });
 
-  useEffect(() => {
-    let status = 'idle';
-    if (notice?.kind === 'error') status = 'error';
-    else if (incomingReq) status = 'incoming_req';
-    else if (sendStats) status = 'sending';
-    else if (recvStats) status = 'receiving';
-    else if (notice?.kind === 'success') status = 'done';
-    statusCallbackRef.current(status);
-  }, [notice, incomingReq, sendStats, recvStats]);
+  let ownStatus: CardStatus = 'idle';
+  if (incomingReq) ownStatus = 'incoming_req';
+  else if (sendStats) ownStatus = 'sending';
+  else if (recvStats) ownStatus = 'receiving';
+  else if (notice?.kind === 'error') ownStatus = 'error';
+  else if (notice?.kind === 'success') ownStatus = 'done';
+
+  useEffect(() => { callbacksRef.current.onStatusChange(ownStatus); }, [ownStatus]);
 
   // Notices are transient — clear them so the card returns to its idle actions.
   useEffect(() => {
@@ -186,9 +189,11 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
     return () => clearTimeout(timer);
   }, [notice]);
 
-  // ── Receiver lives for as long as the connection does ──
+  // ── Receiver lives for as long as the link does ──
+  // Tied to the link itself, not to its momentary state: a short network drop
+  // must pause a running transfer, not throw it away.
   useEffect(() => {
-    if (!rtc || rtcState !== 'connected') return;
+    if (!rtc) return;
 
     const receiver = new FileReceiver(rtc, {
       onRequest: req => { setIsAccepting(false); setIncomingReq(req); },
@@ -211,7 +216,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
         setIsAccepting(false);
         setNotice({ kind: 'info', text: message });
       },
-      onSaveReady: items => setSavedItems(items),
+      onSaveReady: item => callbacksRef.current.onFileSaved(item),
     });
     receiverRef.current = receiver;
 
@@ -224,10 +229,9 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
       receiverRef.current = null;
       setIncomingReq(null);
       setRecvStats(null);
-      setSavedItems([]);
       setIsAccepting(false);
     };
-  }, [rtc, rtcState]);
+  }, [rtc]);
 
   // Abandon an in-flight send if the card goes away.
   useEffect(() => () => { senderRef.current?.destroy(); }, []);
@@ -235,7 +239,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
   const startTransfer = useCallback((files: FluxFile[]) => {
     if (files.length === 0) return;
     if (!rtc || !rtc.isOpen) {
-      setNotice({ kind: 'error', text: 'Peer is not connected yet.' });
+      setNotice({ kind: 'error', text: 'This device is not connected yet.' });
       return;
     }
     if (senderRef.current?.isActive) {
@@ -316,6 +320,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
   };
 
   const acceptIncoming = (mode: SaveMode) => {
+    setNotice(null);
     setIncomingReq(null);
     // 'auto' opens a native picker; hold a placeholder so the card does not
     // flash its idle buttons while the dialog is up.
@@ -329,13 +334,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
     setNotice({ kind: 'info', text: 'Transfer declined.' });
   };
 
-  const dismissSaved = () => {
-    receiverRef.current?.clearSavedItems();
-    setSavedItems([]);
-  };
-
   // ── Theme ──
-  const status = peer.activeStatus || 'idle';
   let themeText = 'text-neon-blue';
   let themeBg = 'bg-neon-blue';
   let themeBorder = 'border-neon-blue';
@@ -347,38 +346,39 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
      themeText = 'text-green-400'; themeBg = 'bg-green-400'; themeBorder = 'border-green-400'; themeShadow = 'shadow-[0_0_10px_#4ade80]'; themeStroke = '#4ade80'; hoverBg = 'hover:bg-green-400 hover:text-black';
   } else if (status === 'incoming_req') {
      themeText = 'text-purple-500'; themeBg = 'bg-purple-500'; themeBorder = 'border-purple-500'; themeShadow = 'shadow-[0_0_10px_#a855f7]'; themeStroke = '#a855f7'; hoverBg = 'hover:bg-purple-500 hover:text-black';
-  } else if (status === 'error' || rtcState === 'failed') {
+  } else if (status === 'error' || state === 'failed') {
      themeText = 'text-red-500'; themeBg = 'bg-red-500'; themeBorder = 'border-red-500'; themeShadow = 'shadow-[0_0_10px_#ef4444]'; themeStroke = '#ef4444'; hoverBg = 'hover:bg-red-500 hover:text-black';
-  } else if (rtcState !== 'connected') {
+  } else if (state !== 'connected') {
      themeText = 'text-amber-400'; themeBg = 'bg-amber-400'; themeBorder = 'border-amber-400'; themeShadow = 'shadow-[0_0_10px_#f59e0b] animate-pulse'; themeStroke = '#f59e0b'; hoverBg = 'hover:bg-amber-400 hover:text-black';
   }
 
-  const isIdle = !sendStats && !recvStats && !incomingReq && !isAccepting && rtcState === 'connected';
-  const heavyZipRisk =
-    !!incomingReq && !supportsFileSystemAccess() && incomingReq.totalSize > ZIP_MEMORY_WARN_BYTES;
+  const isIdle = !sendStats && !recvStats && !incomingReq && !isAccepting && state === 'connected';
+  const canStreamToDisk = supportsFileSystemAccess();
+  const isRiskyDownload =
+    !!incomingReq && !canStreamToDisk && incomingReq.totalSize > LARGE_DOWNLOAD_WARN_BYTES;
 
   const subtitle = notice
     ? notice.text
-    : rtcState === 'failed' ? 'Connection lost'
-    : rtcState !== 'connected' ? 'Connecting...'
+    : state === 'failed' ? (peer.problem ?? 'Connection lost')
+    : state === 'reconnecting' ? 'Connection dropped. Reconnecting…'
+    : state !== 'connected' ? 'Connecting...'
     : sendStats || recvStats ? 'Transfer in progress'
     : 'Ready for files';
 
   const subtitleClass = notice?.kind === 'error' ? 'text-red-400/70'
     : notice?.kind === 'success' ? 'text-green-400/70'
     : notice?.kind === 'info' ? 'text-white/50'
-    : rtcState !== 'connected' ? 'text-amber-400/70'
+    : state === 'failed' ? 'text-red-400/70'
+    : state !== 'connected' ? 'text-amber-400/70'
     : `${themeText} transition-colors`;
 
   const sendTitle = sendStats?.phase === 'waiting'
     ? `Waiting for ${name} to accept…`
     : sendStats?.phase === 'packaging'
       ? `Finishing up on ${name}…`
-      : `Sending ${baseName(sendStats?.fileName || '') || '...'}`;
+      : `Sending ${sendStats?.fileName ? baseName(sendStats.fileName) : '...'}`;
 
-  const recvTitle = recvStats?.phase === 'packaging'
-    ? 'Packaging ZIP…'
-    : `Receiving ${baseName(recvStats?.fileName || '') || '...'}`;
+  const recvTitle = `Receiving ${recvStats?.fileName ? baseName(recvStats.fileName) : '...'}`;
 
   return (
     <div
@@ -409,7 +409,8 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
           </div>
           <div className="min-w-0">
             <h3 className="text-white font-medium text-lg truncate">{name}</h3>
-            <p className={`text-sm ${subtitleClass} truncate`} title={subtitle}>{subtitle}</p>
+            {/* Errors carry advice, so let them wrap instead of cutting them off. */}
+            <p className={`text-sm ${subtitleClass} line-clamp-3`} title={subtitle} role="status">{subtitle}</p>
           </div>
         </div>
         <div className={`w-3 h-3 rounded-full ${themeBg} ${themeShadow} transition-colors duration-500 shrink-0`} />
@@ -418,7 +419,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
       {/* Dynamic Main Content Area */}
       <div className="z-10 mt-6 flex-1 flex flex-col justify-center gap-4">
 
-        {rtcState === 'failed' && (
+        {state === 'failed' && (
           <button
             onClick={onRetryConnection}
             className="w-full py-3 px-4 bg-white/5 border border-red-500/30 rounded-xl text-sm font-medium text-red-400 hover:bg-red-500 hover:text-white hover:border-transparent transition-all duration-300 flex items-center justify-center gap-2"
@@ -428,7 +429,7 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
           </button>
         )}
 
-        {rtcState === 'connecting' && !sendStats && !recvStats && (
+        {state === 'connecting' && !sendStats && !recvStats && (
           <div className="flex items-center justify-center gap-3 text-white/30 text-sm py-3">
             <div className="w-4 h-4 border-2 border-white/20 border-t-amber-400 rounded-full animate-spin" />
             Negotiating a direct link…
@@ -460,10 +461,10 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
               </div>
             )}
 
-            {heavyZipRisk && (
+            {isRiskyDownload && (
               <p className="text-amber-400/80 text-[11px] leading-relaxed">
-                This browser has to hold the whole transfer in memory before saving.
-                {' '}For {formatBytes(incomingReq.totalSize)} that may fail — a desktop Chrome or Edge tab can write straight to disk.
+                This browser has to collect the whole transfer before it can save it.
+                {' '}{formatBytes(incomingReq.totalSize)} may be too much. Chrome or Edge on a computer can write straight to disk.
               </p>
             )}
 
@@ -482,12 +483,12 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
               </button>
             </div>
 
-            {supportsFileSystemAccess() && incomingReq.totalFiles > 1 && (
+            {incomingReq.totalFiles > 1 && (canStreamToDisk || incomingReq.totalFiles <= MAX_SEPARATE_FILES) && (
               <button
-                onClick={() => acceptIncoming('zip')}
-                className="text-white/40 hover:text-white/70 text-[11px] underline underline-offset-2 transition-colors self-center"
+                onClick={() => acceptIncoming(canStreamToDisk ? 'zip' : 'separate')}
+                className="text-white/50 hover:text-white/80 text-xs underline underline-offset-2 transition-colors self-center py-1"
               >
-                Skip the folder picker — download as one ZIP
+                {canStreamToDisk ? 'Download as one ZIP instead' : 'Save the files one by one instead of a ZIP'}
               </button>
             )}
           </div>
@@ -520,33 +521,6 @@ export default function DeviceCard({ peer, onStatusChange, onRetryConnection, br
             themeShadow={themeShadow}
             onCancel={() => void receiverRef.current?.cancel()}
           />
-        )}
-
-        {/* Saved blobs: browsers (iOS Safari especially) often swallow an
-            automatic download, which used to lose the files silently. */}
-        {savedItems.length > 0 && !recvStats && (
-          <div className="flex flex-col gap-2 rounded-xl bg-green-500/5 border border-green-500/20 p-3 flux-pop">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-green-400/90 text-xs font-semibold">Ready to save</p>
-              <button onClick={dismissSaved} className="text-white/30 hover:text-white/60 text-[10px] uppercase tracking-wider transition-colors">
-                Dismiss
-              </button>
-            </div>
-            {savedItems.map(item => (
-              <a
-                key={item.url}
-                href={item.url}
-                download={item.name}
-                className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-green-500/20 hover:border-green-500/40 transition-all"
-              >
-                <span className="text-white/80 text-xs truncate" title={item.name}>{item.name}</span>
-                <span className="text-white/40 text-[10px] shrink-0">{formatBytes(item.size)}</span>
-              </a>
-            ))}
-            <p className="text-white/30 text-[10px] leading-relaxed">
-              Tap a file if your browser did not download it automatically.
-            </p>
-          </div>
         )}
 
         {isIdle && (

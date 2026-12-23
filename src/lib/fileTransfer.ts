@@ -1,9 +1,10 @@
 import { WebRTCConnection, ChunkData, DC_LOW_WATER } from './webrtc';
-import JSZip from 'jszip';
+import { Crc32, ZipBuilder } from './zip';
 import {
   FluxFile,
   sanitizePath,
   baseName,
+  numberedPath,
   formatBytes,
   formatDuration,
   supportsFileSystemAccess,
@@ -13,14 +14,17 @@ import {
 const CHUNK_SIZE = 16 * 1024;            // iOS Safari SCTP is unhappy above this
 const READ_SIZE = 2 * 1024 * 1024;       // how much of the file we pull into memory at once
 const HIGH_WATER = 2 * 1024 * 1024;      // pause sending once this much is queued
-const ACCEPT_TIMEOUT = 120_000;          // give up if the peer never answers
+const ACCEPT_TIMEOUT = 180_000;          // give up if the peer never answers
+const DISK_BATCH = 1024 * 1024;          // group small chunks into one disk write
+const MEMORY_BATCH = 16 * 1024 * 1024;   // hand buffered bytes to a Blob this often
 const MAX_LISTED_FILES = 200;            // cap the preview list in the request payload
 
-/** Above this, an in-memory ZIP is a real risk of crashing the receiving tab. */
-export const ZIP_MEMORY_WARN_BYTES = 1.5 * 1024 * 1024 * 1024;
+/** Above this, browsers that cannot write straight to disk may run out of room. */
+export const LARGE_DOWNLOAD_WARN_BYTES = 1.5 * 1024 * 1024 * 1024;
 
 export type TransferPhase = 'waiting' | 'transferring' | 'packaging' | 'done';
-export type SaveMode = 'auto' | 'zip';
+/** 'auto' picks the best the browser offers, 'separate' saves every file on its own. */
+export type SaveMode = 'auto' | 'zip' | 'separate';
 /** Where the received bytes actually end up. */
 export type SaveTarget = 'disk' | 'zip' | 'download';
 
@@ -64,6 +68,24 @@ interface FilePickerWindow {
   showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
   showSaveFilePicker?: (options?: { suggestedName?: string }) => Promise<FileSystemFileHandle>;
 }
+
+type CancelReason =
+  | 'busy' | 'declined' | 'expired'
+  | 'sender_cancel' | 'receiver_cancel'
+  | 'sender_error' | 'receiver_error';
+
+/** What the other side sees when a transfer ends early. */
+const CANCEL_TEXT: Record<CancelReason, string> = {
+  busy: 'That device is busy with another transfer.',
+  declined: 'The other device declined the transfer.',
+  expired: 'The request expired before it was accepted.',
+  sender_cancel: 'The sender cancelled the transfer.',
+  receiver_cancel: 'The other device cancelled the transfer.',
+  sender_error: 'The sender could not finish sending. Ask them to try again.',
+  receiver_error: 'The other device could not save the files. It may be out of space.',
+};
+const FAILURE_REASONS = ['sender_error', 'receiver_error', 'expired'];
+const LINK_LOST = 'The connection was lost before the transfer finished.';
 
 /** Every control frame that crosses the data channel. */
 interface ControlMessage {
@@ -168,15 +190,15 @@ export class FileSender {
     this.started = true;
 
     if (this.files.length === 0) { this.fail('No files selected.'); return; }
-    if (!this.rtc.isOpen) { this.fail('Peer is not connected.'); return; }
+    if (!this.rtc.isOpen) { this.fail('That device is not connected.'); return; }
 
     this.dataHandler = data => { if (typeof data === 'string') this.handleControl(data); };
     this.rtc.onData(this.dataHandler);
 
-    this.closeHandler = () => this.fail('Connection to peer was lost.');
+    this.closeHandler = () => this.fail(LINK_LOST);
     this.rtc.onClose(this.closeHandler);
 
-    this.rtc.send(JSON.stringify({
+    this.rtc.sendControl({
       type: 'transfer_req',
       id: this.id,
       totalFiles: this.files.length,
@@ -187,18 +209,18 @@ export class FileSender {
         size: f.file.size,
         type: f.file.type,
       })),
-    }));
+    });
 
     this.emit(true);
     this.acceptTimer = setTimeout(() => {
-      if (this.phase === 'waiting') this.fail('Peer did not respond in time.');
+      if (this.phase === 'waiting') this.fail('The other device did not respond in time.', 'expired');
     }, ACCEPT_TIMEOUT);
   }
 
   /** Stop sending and tell the peer, e.g. the user pressed Cancel. */
   public cancel(message = 'Transfer cancelled.') {
     if (this.stopped) return;
-    try { this.rtc.send(JSON.stringify({ type: 'cancel', id: this.id, reason: 'sender_cancel' })); } catch {}
+    this.rtc.sendControl({ type: 'cancel', id: this.id, reason: 'sender_cancel' });
     this.teardown();
     this.cb.onCancelled(message);
   }
@@ -224,11 +246,9 @@ export class FileSender {
       void this.pump();
     } else if (msg.type === 'cancel') {
       this.teardown();
-      this.cb.onCancelled(
-        msg.reason === 'busy'
-          ? 'Peer is busy with another transfer.'
-          : 'Peer declined the transfer.'
-      );
+      const text = CANCEL_TEXT[msg.reason as CancelReason] ?? CANCEL_TEXT.receiver_cancel;
+      if (FAILURE_REASONS.includes(msg.reason ?? '')) this.cb.onError(text);
+      else this.cb.onCancelled(text);
     } else if (msg.type === 'transfer_complete_ack') {
       this.phase = 'done';
       this.emit(true);
@@ -239,7 +259,6 @@ export class FileSender {
 
   private async pump() {
     const channel = this.rtc.dataChannel;
-    if (!channel) { this.fail('Data channel unavailable.'); return; }
 
     try {
       for (let i = 0; i < this.files.length; i++) {
@@ -249,20 +268,20 @@ export class FileSender {
         this.fileIndex = i;
         this.currentName = path;
 
-        this.rtc.send(JSON.stringify({
+        this.rtc.sendControl({
           type: 'file_start',
           id: this.id,
           index: i,
           name: path,
           size: file.size,
           mimeType: file.type,
-        }));
+        });
         this.emit(true);
 
         let offset = 0;
         while (offset < file.size) {
           if (this.stopped) return;
-          if (channel.readyState !== 'open') { this.fail('Connection to peer was lost.'); return; }
+          if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
           const slice = file.slice(offset, Math.min(offset + READ_SIZE, file.size));
           const buffer = new Uint8Array(await readBlob(slice));
@@ -276,11 +295,11 @@ export class FileSender {
           let pos = 0;
           while (pos < buffer.byteLength) {
             if (this.stopped) return;
-            if (channel.readyState !== 'open') { this.fail('Connection to peer was lost.'); return; }
+            if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
             await this.waitForDrain(channel);
             if (this.stopped) return;
-            if (channel.readyState !== 'open') { this.fail('Connection to peer was lost.'); return; }
+            if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
             const end = Math.min(pos + CHUNK_SIZE, buffer.byteLength);
             channel.send(buffer.slice(pos, end));
@@ -291,19 +310,20 @@ export class FileSender {
         }
 
         if (this.stopped) return;
-        this.rtc.send(JSON.stringify({ type: 'file_done', id: this.id, index: i }));
+        this.rtc.sendControl({ type: 'file_done', id: this.id, index: i });
       }
 
       if (this.stopped) return;
       this.fileIndex = Math.max(0, this.files.length - 1);
-      this.rtc.send(JSON.stringify({ type: 'all_done', id: this.id }));
+      this.rtc.sendControl({ type: 'all_done', id: this.id });
 
       // Bytes are out the door, but the receiver may still be zipping or
       // flushing to disk — say so instead of sitting at "Sending 100%".
       this.phase = 'packaging';
       this.emit(true);
     } catch (e) {
-      this.fail(`Transfer failed: ${(e as Error).message}`);
+      // Usually a file that was moved, renamed or deleted after it was picked.
+      this.fail(`Could not read "${baseName(this.currentName)}": ${(e as Error).message}`);
     }
   }
 
@@ -359,8 +379,10 @@ export class FileSender {
     });
   }
 
-  private fail(message: string) {
+  /** End with an error and tell the peer, who would otherwise wait forever. */
+  private fail(message: string, reason: CancelReason = 'sender_error') {
     if (this.stopped) return;
+    this.rtc.sendControl({ type: 'cancel', id: this.id, reason });
     this.teardown();
     this.cb.onError(message);
   }
@@ -383,8 +405,8 @@ export interface ReceiverCallbacks {
   onDone: (fileCount: number) => void;
   onError: (message: string) => void;
   onCancelled: (message: string) => void;
-  /** Blobs ready to save — shown as tappable links when auto-download is blocked. */
-  onSaveReady: (items: SavedItem[]) => void;
+  /** A finished file. The caller owns `url` from here on and revokes it when done. */
+  onSaveReady: (item: SavedItem) => void;
 }
 
 export class FileReceiver {
@@ -401,19 +423,25 @@ export class FileReceiver {
   private writer: FileSystemWritableFileStream | null = null;
 
   // Buffered targets (everything else)
-  private zip: JSZip | null = null;
-  private buffers: ArrayBuffer[] = [];
-  private savedItems: SavedItem[] = [];
+  private zip: ZipBuilder | null = null;
+  private crc: Crc32 | null = null;
+  private blobs: Blob[] = [];
+
+  // Bytes of the current file that are not written or turned into a Blob yet
+  private chunks: ArrayBuffer[] = [];
+  private chunkBytes = 0;
 
   private currentName = '';
   private currentMime = '';
+  private expectedSize = 0;
+  private receivedSize = 0;
+  private usedPaths = new Set<string>();
   private fileIndex = 0;
   private filesWritten = 0;
   private saveTarget: SaveTarget = 'download';
 
   private totalSize = 0;
   private totalReceived = 0;
-  private packagingPercent = 0;
   private phase: TransferPhase = 'waiting';
 
   private meter = new SpeedMeter();
@@ -425,12 +453,7 @@ export class FileReceiver {
   constructor(rtc: WebRTCConnection, cb: ReceiverCallbacks) {
     this.rtc = rtc;
     this.cb = cb;
-    this.closeHandler = () => {
-      if (this.activeId && this.accepted) {
-        this.resetTransfer();
-        this.cb.onError('Connection to peer was lost.');
-      }
-    };
+    this.closeHandler = () => { void this.handleLinkLost(); };
     this.rtc.onClose(this.closeHandler);
   }
 
@@ -439,22 +462,16 @@ export class FileReceiver {
     if (this.destroyed) return;
     this.queue = this.queue
       .then(() => this.processData(data))
-      .catch(e => console.error('Stream processing error:', e));
-  }
-
-  public get isReceiving(): boolean {
-    return this.accepted && this.activeId !== null;
-  }
-
-  public get hasPendingRequest(): boolean {
-    return this.request !== null && !this.accepted;
+      // Any failure while saving ends the transfer. Carrying on would hand the
+      // user a file with a hole in it and report it as received.
+      .catch(e => this.fail(e as Error));
   }
 
   private async processData(data: ChunkData) {
+    if (this.destroyed) return;
     if (typeof data !== 'string') {
       // Binary before an accept means a stale/unsolicited chunk — drop it.
-      if (!this.accepted) return;
-      await this.writeChunk(data);
+      if (this.accepted) await this.writeChunk(data);
       return;
     }
 
@@ -463,13 +480,15 @@ export class FileReceiver {
 
     switch (msg.type) {
       case 'transfer_req':
-        await this.onRequest(msg);
+        this.onRequest(msg);
         return;
       case 'cancel':
         if (msg.id && msg.id === this.activeId) {
+          const text = CANCEL_TEXT[msg.reason as CancelReason] ?? CANCEL_TEXT.sender_cancel;
           await this.abortWriting();
           this.resetTransfer();
-          this.cb.onCancelled('Sender cancelled the transfer.');
+          if (FAILURE_REASONS.includes(msg.reason ?? '')) this.cb.onError(text);
+          else this.cb.onCancelled(text);
         }
         return;
       case 'file_start':
@@ -479,7 +498,7 @@ export class FileReceiver {
         if (this.guard(msg.id)) await this.onFileDone();
         return;
       case 'all_done':
-        if (this.guard(msg.id)) await this.onAllDone();
+        if (this.guard(msg.id)) this.onAllDone();
         return;
       default:
         // 'ready' / 'transfer_complete_ack' belong to our own outgoing transfer.
@@ -491,16 +510,15 @@ export class FileReceiver {
     return this.accepted && !!id && id === this.activeId;
   }
 
-  private async onRequest(msg: ControlMessage) {
+  private onRequest(msg: ControlMessage) {
     // One transfer at a time per peer — otherwise two file streams interleave
     // on the same channel and both land corrupted.
     if (this.activeId && this.accepted) {
-      this.rtc.send(JSON.stringify({ type: 'cancel', id: msg.id, reason: 'busy' }));
+      this.rtc.sendControl({ type: 'cancel', id: msg.id, reason: 'busy' });
       return;
     }
 
     this.resetTransfer();
-    this.clearSavedItems();
 
     this.request = {
       id: msg.id ?? newTransferId(),
@@ -514,42 +532,38 @@ export class FileReceiver {
     this.cb.onRequest(this.request);
   }
 
-  /**
-   * @param mode 'auto' streams straight to disk where the browser allows it,
-   *             'zip' always produces a single downloadable archive.
-   */
   public async accept(mode: SaveMode = 'auto') {
     const req = this.request;
     if (!req || this.accepted) return;
 
     const multiple = req.totalFiles > 1;
-
-    const picker = (typeof window !== 'undefined' ? window : {}) as unknown as FilePickerWindow;
+    let directory: FileSystemDirectoryHandle | null = null;
+    let singleFile: FileSystemFileHandle | null = null;
 
     if (mode === 'auto' && supportsFileSystemAccess()) {
+      const picker = window as unknown as FilePickerWindow;
       try {
         if (multiple && supportsDirectoryPicker() && picker.showDirectoryPicker) {
-          this.outDirHandle = await picker.showDirectoryPicker({ mode: 'readwrite' });
-          this.saveTarget = 'disk';
+          directory = await picker.showDirectoryPicker({ mode: 'readwrite' });
         } else if (!multiple && picker.showSaveFilePicker) {
-          this.singleFileHandle = await picker.showSaveFilePicker({
+          singleFile = await picker.showSaveFilePicker({
             // Must be a bare file name — a folder transfer's "dir/file.txt" throws.
             suggestedName: baseName(req.files[0]?.name || 'download'),
           });
-          this.saveTarget = 'disk';
         }
       } catch {
-        // Dismissing the picker used to abort the whole transfer. Fall back to
-        // a download instead so the files still arrive.
-        this.outDirHandle = null;
-        this.singleFileHandle = null;
+        // Dismissed. Fall back to a download so the files still arrive.
       }
+      // The sender may have cancelled, expired or dropped off while the dialog was
+      // open. Accepting a request that is gone would leave the card waiting forever.
+      if (this.request !== req || this.destroyed) return;
     }
 
-    if (this.saveTarget !== 'disk') {
-      this.saveTarget = multiple ? 'zip' : 'download';
-      if (multiple) this.zip = new JSZip();
-    }
+    this.outDirHandle = directory;
+    this.singleFileHandle = singleFile;
+    if (directory || singleFile) this.saveTarget = 'disk';
+    else if (multiple && mode !== 'separate') this.useZip();
+    else this.saveTarget = 'download';
 
     this.accepted = true;
     this.phase = 'transferring';
@@ -557,140 +571,188 @@ export class FileReceiver {
     this.meter.push(0);
     this.emit(true);
 
-    this.rtc.send(JSON.stringify({ type: 'ready', id: this.activeId }));
+    this.rtc.sendControl({ type: 'ready', id: this.activeId });
   }
 
   public decline() {
     if (!this.request) return;
-    this.rtc.send(JSON.stringify({ type: 'cancel', id: this.activeId, reason: 'declined' }));
+    this.rtc.sendControl({ type: 'cancel', id: this.activeId, reason: 'declined' });
     this.resetTransfer();
   }
 
   /** Abort a transfer that is already running. */
   public async cancel(message = 'Transfer cancelled.') {
     if (!this.activeId) return;
-    this.rtc.send(JSON.stringify({ type: 'cancel', id: this.activeId, reason: 'receiver_cancel' }));
-    await this.abortWriting();
+    this.rtc.sendControl({ type: 'cancel', id: this.activeId, reason: 'receiver_cancel' });
+    const writer = this.detachWriter();
     this.resetTransfer();
     this.cb.onCancelled(message);
+    await writer?.abort().catch(() => {});
   }
 
   public destroy() {
     this.destroyed = true;
     if (this.closeHandler) { this.rtc.offClose(this.closeHandler); this.closeHandler = null; }
     void this.abortWriting();
-    this.clearSavedItems();
+  }
+
+  private async fail(error: Error) {
+    console.error('Could not save the transfer:', error);
+    if (!this.activeId || !this.accepted) return;
+    this.rtc.sendControl({ type: 'cancel', id: this.activeId, reason: 'receiver_error' });
+    const name = baseName(this.currentName);
+    const isFull = error.name === 'QuotaExceededError';
+    await this.abortWriting();
+    this.resetTransfer();
+    this.cb.onError(isFull
+      ? 'There is not enough free space to save the files.'
+      : `Could not save "${name}": ${error.message}`);
+  }
+
+  private async handleLinkLost() {
+    const wasReceiving = this.accepted;
+    const hadRequest = this.activeId !== null;
+    const writer = this.detachWriter();
+    this.resetTransfer();
+    if (wasReceiving) this.cb.onError(LINK_LOST);
+    else if (hadRequest) this.cb.onCancelled('The other device disconnected.');
+    await writer?.abort().catch(() => {});
   }
 
   // ── Writing ───────────────────────────────────────────────
 
+  private useZip() {
+    this.saveTarget = 'zip';
+    this.zip ??= new ZipBuilder();
+  }
+
   private async onFileStart(msg: ControlMessage) {
-    this.currentName = sanitizePath(msg.name ?? 'file');
+    const wanted = sanitizePath(msg.name ?? 'file');
+    this.currentName = wanted;
     this.currentMime = msg.mimeType || 'application/octet-stream';
+    this.expectedSize = msg.size ?? 0;
+    this.receivedSize = 0;
     this.fileIndex = typeof msg.index === 'number' ? msg.index : this.fileIndex;
-    this.buffers = [];
+    this.clearChunks();
     this.writer = null;
 
     if (this.outDirHandle || this.singleFileHandle) {
       try {
-        this.writer = await this.openWriter(this.currentName);
+        const writer = await this.openWriter(wanted);
+        // Cancelled while the file was being opened: nobody will close it later.
+        if (!this.accepted) { await writer.abort().catch(() => {}); return; }
+        this.writer = writer;
       } catch (e) {
-        // Out of quota, permission revoked, illegal name… buffer it instead of
-        // dropping the bytes on the floor like the previous version did.
-        console.error('Filesystem write failed, falling back to download:', e);
-        this.writer = null;
+        // Permission revoked or a name the disk refuses. This file has not started
+        // yet, so it can still be delivered whole as a download instead.
+        console.error('Cannot write to the chosen location, using a download:', e);
         this.outDirHandle = null;
         this.singleFileHandle = null;
-        this.saveTarget = (this.request?.totalFiles ?? 1) > 1 ? 'zip' : 'download';
-        if (this.saveTarget === 'zip' && !this.zip) this.zip = new JSZip();
+        if ((this.request?.totalFiles ?? 1) > 1) this.useZip();
+        else this.saveTarget = 'download';
       }
     }
-
+    if (!this.writer) this.currentName = await this.freePath(wanted, async () => false);
+    this.crc = this.zip && !this.writer ? new Crc32() : null;
     this.emit(true);
   }
 
-  private async openWriter(name: string): Promise<FileSystemWritableFileStream> {
-    if (this.singleFileHandle) {
-      return await this.singleFileHandle.createWritable();
+  /** First variant of a name that neither this transfer nor the disk uses yet. */
+  private async freePath(wanted: string, exists: (path: string) => Promise<boolean>): Promise<string> {
+    for (let n = 0; ; n++) {
+      const path = numberedPath(wanted, n);
+      const key = path.toLowerCase(); // Windows and macOS ignore case in names
+      if (this.usedPaths.has(key) || await exists(path)) continue;
+      this.usedPaths.add(key);
+      return path;
     }
+  }
+
+  private async openWriter(name: string): Promise<FileSystemWritableFileStream> {
+    if (this.singleFileHandle) return await this.singleFileHandle.createWritable();
 
     const segments = name.split('/');
     let dir = this.outDirHandle!;
-    for (let i = 0; i < segments.length - 1; i++) {
-      dir = await dir.getDirectoryHandle(segments[i], { create: true });
+    for (const segment of segments.slice(0, -1)) {
+      dir = await dir.getDirectoryHandle(segment, { create: true });
     }
-    const handle = await dir.getFileHandle(segments[segments.length - 1], { create: true });
+
+    // Opening an existing file would replace it without asking, so take a new name.
+    this.currentName = await this.freePath(name, async path => {
+      try {
+        await dir.getFileHandle(path.split('/').pop()!);
+        return true;
+      } catch (e) {
+        if ((e as Error).name === 'NotFoundError') return false;
+        if ((e as Error).name === 'TypeMismatchError') return true; // a folder has this name
+        throw e;
+      }
+    });
+    const handle = await dir.getFileHandle(this.currentName.split('/').pop()!, { create: true });
     return await handle.createWritable();
   }
 
   private async writeChunk(data: ArrayBuffer) {
-    if (this.writer) {
-      try {
-        await this.writer.write(new Uint8Array(data));
-      } catch (e) {
-        console.error('Write error:', e);
-        this.writer = null;
-        this.buffers.push(data);
-      }
-    } else {
-      this.buffers.push(data);
-    }
-
+    this.receivedSize += data.byteLength;
     this.totalReceived += data.byteLength;
+    if (this.receivedSize > this.expectedSize) throw new Error('received more data than announced');
+
+    this.crc?.update(new Uint8Array(data));
+    this.chunks.push(data);
+    this.chunkBytes += data.byteLength;
+    if (this.chunkBytes >= (this.writer ? DISK_BATCH : MEMORY_BATCH)) await this.flushChunks();
     this.emit();
   }
 
+  /** Move collected chunks out of script memory: to disk, or into a Blob. */
+  private async flushChunks() {
+    if (this.chunkBytes === 0) return;
+    const batch = new Blob(this.chunks);
+    this.clearChunks();
+    if (this.writer) await this.writer.write(batch);
+    else this.blobs.push(batch);
+  }
+
+  private clearChunks() {
+    this.chunks = [];
+    this.chunkBytes = 0;
+  }
+
   private async onFileDone() {
+    if (this.receivedSize !== this.expectedSize) {
+      throw new Error(`only ${formatBytes(this.receivedSize)} of ${formatBytes(this.expectedSize)} arrived`);
+    }
+    await this.flushChunks();
+
     if (this.writer) {
-      try { await this.writer.close(); } catch (e) { console.error('Close error:', e); }
+      // The data only reaches its final place here, so a full disk shows up now.
+      const writer = this.writer;
+      await writer.close();
       this.writer = null;
-    } else if (this.zip) {
-      // Blob (not ArrayBuffer) keeps large files off the JS heap where possible.
-      this.zip.file(this.currentName, new Blob(this.buffers, { type: this.currentMime }));
-      this.buffers = [];
     } else {
-      // Single-file, no filesystem API: hand it straight to the browser.
-      this.stageBlob(baseName(this.currentName), new Blob(this.buffers, { type: this.currentMime }));
-      this.buffers = [];
+      const file = new Blob(this.blobs, { type: this.currentMime });
+      this.blobs = [];
+      if (this.zip && this.crc) this.zip.add(this.currentName, file, this.crc.value);
+      else this.stageBlob(baseName(this.currentName), file);
     }
     this.filesWritten++;
   }
 
-  private async onAllDone() {
-    if (this.zip) {
-      this.phase = 'packaging';
-      this.packagingPercent = 0;
-      this.emit(true);
-
-      const archive = this.zip;
-      this.zip = null;
-      try {
-        const blob = await archive.generateAsync(
-          // STORE, not DEFLATE: transferred media is already compressed, and
-          // deflating gigabytes in the main thread freezes the tab.
-          { type: 'blob', compression: 'STORE', streamFiles: false },
-          meta => {
-            this.packagingPercent = meta.percent;
-            this.emit();
-          }
-        );
-        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-        this.stageBlob(`flux-${stamp}.zip`, blob);
-      } catch (e) {
-        this.resetTransfer();
-        this.cb.onError(`Could not build the ZIP: ${(e as Error).message}`);
-        return;
-      }
+  private onAllDone() {
+    const count = this.filesWritten;
+    if (count !== this.request?.totalFiles) {
+      throw new Error(`only ${count} of ${this.request?.totalFiles ?? 0} files arrived`);
     }
 
-    const count = this.filesWritten;
+    if (this.zip) {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      this.stageBlob(`flux-${stamp}.zip`, this.zip.finish());
+    }
+
     this.phase = 'done';
     this.emit(true);
-
-    this.rtc.send(JSON.stringify({ type: 'transfer_complete_ack', id: this.activeId }));
-    this.activeId = null;
-    this.accepted = false;
-    this.request = null;
+    this.rtc.sendControl({ type: 'transfer_complete_ack', id: this.activeId });
+    this.resetTransfer();
     this.cb.onDone(count);
   }
 
@@ -698,10 +760,9 @@ export class FileReceiver {
 
   private stageBlob(name: string, blob: Blob) {
     const url = URL.createObjectURL(blob);
-    this.savedItems = [...this.savedItems, { name, url, size: blob.size }];
     // Publish first: if the browser blocks the programmatic click (common on
     // iOS Safari) the user still has a real link to tap.
-    this.cb.onSaveReady(this.savedItems);
+    this.cb.onSaveReady({ name, url, size: blob.size });
     this.triggerDownload(name, url);
   }
 
@@ -720,22 +781,20 @@ export class FileReceiver {
     }
   }
 
-  public clearSavedItems() {
-    this.savedItems.forEach(item => URL.revokeObjectURL(item.url));
-    this.savedItems = [];
-    this.cb.onSaveReady([]);
-  }
-
   // ── Bookkeeping ───────────────────────────────────────────
 
-  private async abortWriting() {
-    if (this.writer) {
-      try { await this.writer.abort(); } catch {}
-      this.writer = null;
-    }
+  private detachWriter(): FileSystemWritableFileStream | null {
+    const writer = this.writer;
+    this.writer = null;
+    return writer;
   }
 
-  /** Reset every per-transfer counter. Skipping this made a second transfer
+  /** Discards the partial file; the browser never puts it at its final name. */
+  private async abortWriting() {
+    await this.detachWriter()?.abort().catch(() => {});
+  }
+
+  /** Reset every per-transfer field. Skipping this made a second transfer
    *  report >100% progress and a nonsense ETA. */
   private resetTransfer() {
     this.request = null;
@@ -745,14 +804,18 @@ export class FileReceiver {
     this.singleFileHandle = null;
     this.writer = null;
     this.zip = null;
-    this.buffers = [];
+    this.crc = null;
+    this.blobs = [];
+    this.clearChunks();
     this.currentName = '';
     this.currentMime = '';
+    this.expectedSize = 0;
+    this.receivedSize = 0;
+    this.usedPaths.clear();
     this.fileIndex = 0;
     this.filesWritten = 0;
     this.totalSize = 0;
     this.totalReceived = 0;
-    this.packagingPercent = 0;
     this.saveTarget = 'download';
     this.phase = 'waiting';
     this.meter.reset();
@@ -767,14 +830,10 @@ export class FileReceiver {
     const bps = this.meter.bytesPerSecond();
     const remaining = Math.max(0, this.totalSize - this.totalReceived);
 
-    const progress = this.phase === 'packaging'
-      ? this.packagingPercent
-      : this.totalSize === 0
-        ? (this.phase === 'done' ? 100 : 0)
-        : Math.min(100, (this.totalReceived / this.totalSize) * 100);
-
     this.cb.onStats({
-      progress,
+      progress: this.totalSize === 0
+        ? (this.phase === 'done' ? 100 : 0)
+        : Math.min(100, (this.totalReceived / this.totalSize) * 100),
       speedStr: `${formatBytes(bps)}/s`,
       etaStr: bps > 0 && remaining > 0 ? formatDuration(remaining / bps) : '--:--',
       fileName: this.currentName,
