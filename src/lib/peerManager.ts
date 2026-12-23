@@ -1,11 +1,14 @@
 import { socketService, PeerInfo, TaggedCandidate, TaggedDescription } from './socket';
 import { fetchIceServers, WebRTCConnection } from './webrtc';
+import type { ConnectionPath } from './connectionPath';
 
 export type PeerState = 'connecting' | 'connected' | 'reconnecting' | 'failed';
 
 export interface Peer extends PeerInfo {
   state: PeerState;
   rtc?: WebRTCConnection;
+  /** How files travel to this device, once the link is up. */
+  path?: ConnectionPath;
   /** Why the link failed, when there is something the user can do about it. */
   problem?: string;
 }
@@ -154,8 +157,11 @@ export class PeerManager {
         }
         this.update(entry, { state });
       },
+      onPathChange: path => {
+        if (entry.peer.rtc === rtc) this.update(entry, { path });
+      },
     });
-    this.update(entry, { rtc, state: 'connecting', problem: undefined });
+    this.update(entry, { rtc, state: 'connecting', path: undefined, problem: undefined });
     // After swapping in the new link, so closing the old one is not seen as a loss.
     previous?.close();
 

@@ -1,4 +1,5 @@
 import type { SignalEvent, TaggedCandidate, TaggedDescription } from './socket';
+import { readPath, type ConnectionPath } from './connectionPath';
 
 export type ChunkData = ArrayBuffer | string;
 
@@ -76,6 +77,8 @@ const RESTART_DELAY = 2_500;
 const RESTART_INTERVAL = 6_000;
 /** Give up on a broken link after this long and fail its transfers. */
 const RECOVERY_DEADLINE = 30_000;
+/** How often to look up which way the data travels. */
+const PATH_INTERVAL = 3_000;
 
 export type LinkState = 'connected' | 'reconnecting';
 
@@ -88,6 +91,7 @@ export interface WebRTCOptions {
   iceServers: RTCIceServer[];
   signal: (event: SignalEvent, payload: object) => void;
   onLinkChange: (state: LinkState) => void;
+  onPathChange: (path: ConnectionPath) => void;
 }
 
 /**
@@ -116,6 +120,9 @@ export class WebRTCConnection {
   private closed = false;
   private recovering = false;
   private recoveryTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+  private path: ConnectionPath | null = null;
+  private pathTimer?: ReturnType<typeof setInterval>;
 
   constructor(options: WebRTCOptions) {
     this.options = options;
@@ -206,7 +213,10 @@ export class WebRTCConnection {
 
     if (state === 'connected') {
       this.stopRecovery();
-      if (this.isOpen) this.options.onLinkChange('connected');
+      if (this.isOpen) {
+        this.options.onLinkChange('connected');
+        void this.checkPath();
+      }
     } else if (state === 'disconnected' || state === 'failed') {
       // Never been open: the first attempt failed and is not worth repairing.
       if (!this.wasOpen) { if (state === 'failed') this.close(); return; }
@@ -243,6 +253,9 @@ export class WebRTCConnection {
     ch.onopen = () => {
       this.wasOpen = true;
       this.options.onLinkChange('connected');
+      // The browser may move to a better path later, or to another network.
+      void this.checkPath();
+      this.pathTimer = setInterval(() => void this.checkPath(), PATH_INTERVAL);
     };
     ch.onmessage = (e) => {
       if (this.listeners.length === 0) this.unread.push(e.data);
@@ -250,6 +263,17 @@ export class WebRTCConnection {
     };
     // onerror is always followed by onclose, which is where cleanup happens.
     ch.onclose = () => this.close();
+  }
+
+  private async checkPath() {
+    try {
+      const path = readPath(await this.pc.getStats());
+      if (this.closed || !path || path === this.path) return;
+      this.path = path;
+      this.options.onPathChange(path);
+    } catch {
+      // Only a label depends on this.
+    }
   }
 
   private deliver(data: ChunkData) {
@@ -305,6 +329,7 @@ export class WebRTCConnection {
     if (this.closed) return;
     this.closed = true;
     this.stopRecovery();
+    clearInterval(this.pathTimer);
     this.unread = [];
     try { this.dataChannel.close(); } catch {}
     try { this.pc.close(); } catch {}

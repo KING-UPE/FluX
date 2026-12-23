@@ -12,6 +12,8 @@ beyond what the receiving device can store.
 - **Send to all** — broadcast one selection to every device in the room at once.
 - **Survives network drops** — a transfer pauses and carries on after a short Wi-Fi loss
   or a signaling server restart.
+- **Shows the route** — each device card says whether files stay on the same network, go
+  over the internet or pass through a relay.
 - **Saves the best way each browser allows** — straight to disk via the File System
   Access API (Chrome/Edge desktop), otherwise as one ZIP or as separate downloads.
   Existing files are never overwritten.
@@ -52,8 +54,8 @@ screen awake need HTTPS or `localhost`.
 npm test
 ```
 
-Starts real signaling server processes and checks rooms, codes, reconnects, restarts
-and malformed input.
+Checks how links are classified, then starts real signaling server processes and tests
+rooms, codes, reconnects, restarts and malformed input. Needs Node 22.18 or newer.
 
 ## Configuration
 
@@ -95,6 +97,7 @@ src/lib/socket.ts    Signaling client: rooms, reconnects, device identity
 src/lib/peerManager.ts   One link per device: who offers, retries, who left
 src/lib/webrtc.ts    RTCPeerConnection + data channel wrapper, link recovery
 src/lib/fileTransfer.ts  Transfer protocol: FileSender / FileReceiver
+src/lib/connectionPath.ts Tells local, internet and relay links apart
 src/lib/zip.ts       Streaming ZIP writer (stored entries, ZIP64)
 src/lib/fileUtils.ts     File collection, folder traversal, path sanitizing
 src/lib/site.ts      Site URL, name and social links
