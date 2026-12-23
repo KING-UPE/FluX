@@ -160,9 +160,11 @@ export class FileSender {
   private cb: SenderCallbacks;
 
   private totalSize = 0;
-  private totalSent = 0;
-  private fileIndex = 0;
-  private currentName = '';
+  private totalQueued = 0;   // handed to the data channel
+  private totalSent = 0;     // of those, the bytes that have left its queue
+  private currentName = '';  // file being read, which runs ahead of the one being sent
+  private shownIndex = 0;    // file the sent bytes have reached
+  private shownEnd = 0;      // where that file ends, counted in bytes from the start
   private phase: TransferPhase = 'waiting';
 
   private meter = new SpeedMeter();
@@ -179,6 +181,7 @@ export class FileSender {
     this.rtc = rtc;
     this.cb = cb;
     this.totalSize = files.reduce((sum, f) => sum + f.file.size, 0);
+    this.shownEnd = files[0]?.file.size ?? 0;
   }
 
   public get isActive(): boolean {
@@ -265,7 +268,6 @@ export class FileSender {
         if (this.stopped) return;
 
         const { file, path } = this.files[i];
-        this.fileIndex = i;
         this.currentName = path;
 
         this.rtc.sendControl({
@@ -297,13 +299,13 @@ export class FileSender {
             if (this.stopped) return;
             if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
-            await this.waitForDrain(channel);
+            await this.waitForDrain(channel, HIGH_WATER, DC_LOW_WATER);
             if (this.stopped) return;
             if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
             const end = Math.min(pos + CHUNK_SIZE, buffer.byteLength);
             channel.send(buffer.slice(pos, end));
-            this.totalSent += end - pos;
+            this.totalQueued += end - pos;
             pos = end;
             this.emit();
           }
@@ -314,8 +316,11 @@ export class FileSender {
       }
 
       if (this.stopped) return;
-      this.fileIndex = Math.max(0, this.files.length - 1);
       this.rtc.sendControl({ type: 'all_done', id: this.id });
+
+      // Up to HIGH_WATER is still queued, which takes a while on a slow link.
+      await this.waitForDrain(channel, 0, 0);
+      if (this.stopped) return;
 
       // Bytes are out the door, but the receiver may still be zipping or
       // flushing to disk — say so instead of sitting at "Sending 100%".
@@ -331,9 +336,11 @@ export class FileSender {
    * Block until the outgoing buffer drains. The previous implementation gave up
    * after a fixed 150 ms whether or not the buffer had cleared, which let the
    * queue grow unbounded on slow links until send() threw.
+   *
+   * Waits only if more than `limit` is queued, and then until `target` is left.
    */
-  private waitForDrain(channel: RTCDataChannel): Promise<void> {
-    if (channel.bufferedAmount <= HIGH_WATER) return Promise.resolve();
+  private waitForDrain(channel: RTCDataChannel, limit: number, target: number): Promise<void> {
+    if (channel.bufferedAmount <= limit) return Promise.resolve();
 
     return new Promise<void>(resolve => {
       let settled = false;
@@ -344,13 +351,13 @@ export class FileSender {
         clearInterval(poll);
         resolve();
       };
-      const onLow = () => finish();
+      const onLow = () => { if (channel.bufferedAmount <= target) finish(); };
       channel.addEventListener('bufferedamountlow', onLow);
-      // Safety net: some browsers drop bufferedamountlow under load.
+      // Keeps the progress moving, and is a safety net: some browsers drop
+      // bufferedamountlow under load.
       const poll = setInterval(() => {
-        if (this.stopped || channel.readyState !== 'open' || channel.bufferedAmount <= DC_LOW_WATER) {
-          finish();
-        }
+        if (this.stopped || channel.readyState !== 'open' || channel.bufferedAmount <= target) finish();
+        else this.emit();
       }, 50);
     });
   }
@@ -359,6 +366,12 @@ export class FileSender {
     const now = Date.now();
     if (!force && now - this.lastEmit < 150) return;
     this.lastEmit = now;
+
+    // The queue also holds a few control messages, so never let the count go back.
+    this.totalSent = Math.max(this.totalSent, this.totalQueued - this.rtc.dataChannel.bufferedAmount);
+    while (this.totalSent >= this.shownEnd && this.shownIndex < this.files.length - 1) {
+      this.shownEnd += this.files[++this.shownIndex].file.size;
+    }
 
     this.meter.push(this.totalSent);
     const bps = this.meter.bytesPerSecond();
@@ -370,10 +383,10 @@ export class FileSender {
         : Math.min(100, (this.totalSent / this.totalSize) * 100),
       speedStr: `${formatBytes(bps)}/s`,
       etaStr: bps > 0 && remaining > 0 ? formatDuration(remaining / bps) : '--:--',
-      fileName: this.currentName,
+      fileName: this.files[this.shownIndex]?.path ?? '',
       bytesDone: this.totalSent,
       totalBytes: this.totalSize,
-      fileIndex: Math.min(this.fileIndex + 1, this.files.length),
+      fileIndex: Math.min(this.shownIndex + 1, this.files.length),
       totalFiles: this.files.length,
       phase: this.phase,
     });
