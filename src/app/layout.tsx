@@ -92,7 +92,7 @@ export const metadata: Metadata = {
     title: TITLE,
     description: DESCRIPTION,
     images: [SHARE_IMAGE],
-    creator: "@KingUPE",
+    creator: "@Upe_Dasanayaka",
   },
   category: "technology",
 };

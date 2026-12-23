@@ -12,4 +12,5 @@ export const SOCIAL_LINKS = {
   youtube: "https://www.youtube.com/@upendra_dasanayaka",
   facebook: "https://web.facebook.com/UpendraDasanayak/",
   instagram: "https://www.instagram.com/upendra_dasanayaka/",
+  x: "https://x.com/Upe_Dasanayaka",
 };
