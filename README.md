@@ -97,6 +97,7 @@ src/lib/socket.ts    Signaling client: rooms, reconnects, device identity
 src/lib/peerManager.ts   One link per device: who offers, retries, who left
 src/lib/webrtc.ts    RTCPeerConnection + data channel wrapper, link recovery
 src/lib/fileTransfer.ts  Transfer protocol: FileSender / FileReceiver
+src/lib/iceServers.ts    STUN and TURN servers, also when the TURN list is slow
 src/lib/connectionPath.ts Tells local, internet and relay links apart
 src/lib/zip.ts       Streaming ZIP writer (stored entries, ZIP64)
 src/lib/fileUtils.ts     File collection, folder traversal, path sanitizing
