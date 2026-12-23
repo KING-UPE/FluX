@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "npm test --prefix signaling-server"
+    "test": "node --test test/*.test.mjs && npm test --prefix signaling-server"
   },
   "dependencies": {
     "next": "^16.5.3",

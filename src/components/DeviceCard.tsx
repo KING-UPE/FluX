@@ -12,6 +12,7 @@ import {
 } from "@/lib/fileTransfer";
 import { ChunkData } from "@/lib/webrtc";
 import { Peer } from "@/lib/peerManager";
+import type { ConnectionPath } from "@/lib/connectionPath";
 import {
   FluxFile,
   formatBytes,
@@ -68,6 +69,12 @@ const SAVE_TARGET_LABEL: Record<string, string> = {
   disk: 'To disk',
   zip: 'As ZIP',
   download: 'To downloads',
+};
+
+const PATH_LABEL: Record<ConnectionPath, { text: string; hint: string }> = {
+  local: { text: 'Same network', hint: 'Files stay on your local network and use no internet data.' },
+  internet: { text: 'Internet', hint: 'Files go straight to this device over the internet.' },
+  relay: { text: 'Relay', hint: 'Files go over the internet through a relay server, which is usually slower.' },
 };
 
 /** One live transfer: label, numbers, bar and a way out of it. */
@@ -362,7 +369,7 @@ export default function DeviceCard({ peer, status, onStatusChange, onRetryConnec
     : state === 'failed' ? (peer.problem ?? 'Connection lost')
     : state === 'reconnecting' ? 'Connection dropped. Reconnecting…'
     : state !== 'connected' ? 'Connecting...'
-    : sendStats || recvStats ? 'Transfer in progress'
+    : sendStats || recvStats ? 'Transferring'
     : 'Ready for files';
 
   const subtitleClass = notice?.kind === 'error' ? 'text-red-400/70'
@@ -371,6 +378,9 @@ export default function DeviceCard({ peer, status, onStatusChange, onRetryConnec
     : state === 'failed' ? 'text-red-400/70'
     : state !== 'connected' ? 'text-amber-400/70'
     : `${themeText} transition-colors`;
+
+  // An error needs the room, and there is no path to speak of without a link.
+  const pathLabel = state === 'connected' && notice?.kind !== 'error' && peer.path ? PATH_LABEL[peer.path] : null;
 
   const sendTitle = sendStats?.phase === 'waiting'
     ? `Waiting for ${name} to accept…`
@@ -402,18 +412,25 @@ export default function DeviceCard({ peer, status, onStatusChange, onRetryConnec
       )}
 
       {/* Header */}
-      <div className="flex items-center justify-between z-10">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-            <DeviceIcon type={deviceType} color={themeStroke} />
-          </div>
-          <div className="min-w-0">
+      <div className="flex items-center gap-3 z-10">
+        <div className="w-10 h-10 rounded-full bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+          <DeviceIcon type={deviceType} color={themeStroke} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-3">
             <h3 className="text-white font-medium text-lg truncate">{name}</h3>
+            <div className={`w-3 h-3 rounded-full ${themeBg} ${themeShadow} transition-colors duration-500 shrink-0`} />
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2">
             {/* Errors carry advice, so let them wrap instead of cutting them off. */}
-            <p className={`text-sm ${subtitleClass} line-clamp-3`} title={subtitle} role="status">{subtitle}</p>
+            <p className={`min-w-0 text-sm ${subtitleClass} line-clamp-3`} title={subtitle} role="status">{subtitle}</p>
+            {pathLabel && (
+              <span className="shrink-0 text-[11px] text-white/50" title={pathLabel.hint}>
+                <span className="sr-only">Connection: </span>{pathLabel.text}
+              </span>
+            )}
           </div>
         </div>
-        <div className={`w-3 h-3 rounded-full ${themeBg} ${themeShadow} transition-colors duration-500 shrink-0`} />
       </div>
 
       {/* Dynamic Main Content Area */}
