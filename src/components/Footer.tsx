@@ -66,7 +66,7 @@ const Footer = () => {
           <p className="text-white/60 text-sm">
             Developed by{" "}
             <a
-              href="https://upendradasanayaka.vercel.app"
+              href="https://upendradasanayaka.com"
               target="_blank"
               rel="noopener noreferrer"
               className={`${themeText} transition-colors duration-500 font-semibold hover:opacity-80`}
