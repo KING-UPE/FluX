@@ -1,5 +1,6 @@
 import { socketService, PeerInfo, TaggedCandidate, TaggedDescription } from './socket';
-import { fetchIceServers, WebRTCConnection } from './webrtc';
+import { WebRTCConnection } from './webrtc';
+import { fetchIceServers } from './iceServers';
 import type { ConnectionPath } from './connectionPath';
 
 export type PeerState = 'connecting' | 'connected' | 'reconnecting' | 'failed';
@@ -50,7 +51,24 @@ export class PeerManager {
 
   /** Get relay credentials. Cheap to repeat, since a successful answer is cached. */
   async loadIceServers() {
-    this.iceServers = await fetchIceServers();
+    this.useIceServers(await fetchIceServers(late => this.useIceServers(late)));
+  }
+
+  private useIceServers(servers: RTCIceServer[]) {
+    if (servers === this.iceServers) return;
+    this.iceServers = servers;
+    this.entries.forEach(entry => {
+      const rtc = entry.peer.rtc;
+      if (!rtc || rtc.isClosed) return;
+      // A link that already works keeps going, and has the relays for its next repair.
+      rtc.setIceServers(servers);
+      if (entry.peer.state !== 'connecting') return;
+      // This attempt began without relays. A direct route opens within moments, so
+      // give it that long. Waiting out the glare window also makes sure the other
+      // side takes our new offer instead of ignoring it as a crossed one.
+      const wait = Math.max(0, GLARE_WINDOW - (Date.now() - rtc.createdAt));
+      this.setTimer(entry, wait, () => this.open(entry, true));
+    });
   }
 
   // ── Room membership ───────────────────────────────────────
@@ -99,6 +117,7 @@ export class PeerManager {
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.attempts = 0;
+    void this.loadIceServers();
     this.open(entry, true);
   }
 

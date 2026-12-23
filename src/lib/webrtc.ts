@@ -10,66 +10,6 @@ export type ChunkData = ArrayBuffer | string;
  */
 export const DC_LOW_WATER = 256 * 1024;
 
-// ── ICE servers ─────────────────────────────────────────────
-
-const STUN_ONLY: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
-const TURN_TIMEOUT = 5_000;
-/** Browsers slow down noticeably from five ICE servers on, so keep it to 1 + 3. */
-const MAX_TURN_SERVERS = 3;
-
-let cachedIceServers: RTCIceServer[] | null = null;
-
-function firstUrl(server: RTCIceServer): string {
-  return Array.isArray(server.urls) ? server.urls[0] ?? '' : server.urls;
-}
-
-/** Prefer one relay per transport: UDP is fastest, TLS on 443 passes most firewalls. */
-function pickTurnServers(servers: RTCIceServer[]): RTCIceServer[] {
-  const turn = servers.filter(s => /^turns?:/.test(firstUrl(s)));
-  const kindOf = (s: RTCIceServer) => {
-    const url = firstUrl(s);
-    if (url.startsWith('turns:')) return 'tls';
-    return url.includes('transport=tcp') ? 'tcp' : 'udp';
-  };
-  const picked = ['udp', 'tls', 'tcp']
-    .map(kind => turn.find(s => kindOf(s) === kind))
-    .filter((s): s is RTCIceServer => !!s);
-  return picked.slice(0, MAX_TURN_SERVERS);
-}
-
-/**
- * Fetch TURN relay credentials from Metered.ca. Never rejects and never hangs:
- * a slow or failing TURN service must not keep the app from connecting at all.
- */
-export async function fetchIceServers(): Promise<RTCIceServer[]> {
-  if (cachedIceServers) return cachedIceServers;
-
-  const apiKey = process.env.NEXT_PUBLIC_METERED_API_KEY;
-  if (!apiKey) {
-    console.warn('[TURN] No NEXT_PUBLIC_METERED_API_KEY set. Using STUN only, so some networks will not connect.');
-    return STUN_ONLY;
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT);
-  try {
-    const resp = await fetch(
-      `https://flux.metered.live/api/v1/turn/credentials?apiKey=${apiKey}`,
-      { signal: controller.signal }
-    );
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const servers: RTCIceServer[] = await resp.json();
-    cachedIceServers = [...STUN_ONLY, ...pickTurnServers(servers)];
-    return cachedIceServers;
-  } catch (e) {
-    // Not cached, so the next connection attempt gets another chance at TURN.
-    console.error('[TURN] Could not get relay credentials, using STUN only:', e);
-    return STUN_ONLY;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 // ── Connection ──────────────────────────────────────────────
 
 /** ICE often heals by itself within a moment, so wait before renegotiating. */
@@ -203,6 +143,16 @@ export class WebRTCConnection {
   private addCandidate(candidate: RTCIceCandidateInit) {
     // Leftovers from before an ICE restart are rejected here, which is harmless.
     this.pc.addIceCandidate(candidate).catch(() => {});
+  }
+
+  /** Relays that arrived after this link was set up. Used the next time it looks for a route. */
+  public setIceServers(iceServers: RTCIceServer[]) {
+    if (this.closed) return;
+    try {
+      this.pc.setConfiguration({ ...this.pc.getConfiguration(), iceServers });
+    } catch (e) {
+      console.error(`[P2P ${this.peerId.slice(0, 6)}] Could not add the relays:`, e);
+    }
   }
 
   // ── Link health ───────────────────────────────────────────
