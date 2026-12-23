@@ -1,29 +1,46 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { Inter } from "next/font/google";
 import "./globals.css";
 import Footer from "@/components/Footer";
 import { ThemeProvider } from "@/lib/themeContext";
+import { AUTHOR_URL, SITE_NAME, SITE_URL, SOCIAL_LINKS } from "@/lib/site";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
+// Served from our own domain, so the page still renders when Google Fonts is
+// slow or blocked.
+const inter = Inter({ variable: "--font-inter", subsets: ["latin"], display: "swap" });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+const TITLE = "Flux by King UPE – Free P2P File Transfer, No Cloud";
+const DESCRIPTION =
+  "Send files and folders straight from one device to another in your browser. Free, encrypted and peer-to-peer, with no sign-up, no cloud and no size limit.";
+const SHARE_IMAGE = {
+  url: `${SITE_URL}/og-image.jpg`,
+  width: 1200,
+  height: 630,
+  alt: "Flux by King UPE: instant P2P file transfer between a phone, a laptop and folders",
+};
 
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://flux.upendradasanayaka.com";
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#050505",
+};
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: {
-    default: "Flux by King UPE – Instant P2P File Transfer | No Cloud, No Limits",
-    template: "%s | Flux by King UPE",
+    default: TITLE,
+    template: `%s | ${SITE_NAME}`,
   },
-  description:
-    "Flux by King UPE is a free, secure, peer-to-peer file transfer app. Share files & folders instantly across devices over Wi-Fi or the internet using WebRTC. No sign-up, no cloud storage, no file-size limits.",
+  description: DESCRIPTION,
+  manifest: "/manifest.json",
+  icons: {
+    icon: [
+      { url: "/favicon-32.png", sizes: "32x32", type: "image/png" },
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+    ],
+    apple: { url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+  },
+  appleWebApp: { capable: true, title: "Flux", statusBarStyle: "black" },
   keywords: [
     "Flux",
     "Flux by King UPE",
@@ -62,29 +79,20 @@ export const metadata: Metadata = {
     canonical: SITE_URL,
   },
   openGraph: {
-    title: "Flux by King UPE – Instant P2P File Transfer",
-    description:
-      "Share files & folders instantly between any device. No cloud, no limits, no sign-up. Just open and send.",
+    title: TITLE,
+    description: DESCRIPTION,
     url: SITE_URL,
-    siteName: "Flux by King UPE",
+    siteName: SITE_NAME,
     type: "website",
     locale: "en_US",
-    images: [
-      {
-        url: `${SITE_URL}/og-image.png`,
-        width: 1200,
-        height: 630,
-        alt: "Flux by King UPE – P2P File Transfer App",
-      },
-    ],
+    images: [SHARE_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
-    title: "Flux by King UPE – Instant P2P File Transfer",
-    description:
-      "Send files & folders across devices instantly. No cloud, no limits. Built with WebRTC.",
-    images: [`${SITE_URL}/og-image.png`],
-    creator: "@KingUPE",
+    title: TITLE,
+    description: DESCRIPTION,
+    images: [SHARE_IMAGE],
+    creator: "@Upe_Dasanayaka",
   },
   category: "technology",
 };
@@ -94,10 +102,10 @@ const jsonLd = {
   "@context": "https://schema.org",
   "@type": "WebApplication",
   name: "Flux",
-  alternateName: "Flux by King UPE",
+  alternateName: SITE_NAME,
   url: SITE_URL,
-  description:
-    "Free, secure, peer-to-peer file transfer app. Share files & folders instantly across devices over Wi-Fi or the internet using WebRTC.",
+  image: SHARE_IMAGE.url,
+  description: DESCRIPTION,
   applicationCategory: "UtilitiesApplication",
   operatingSystem: "Any (Web Browser)",
   offers: {
@@ -107,11 +115,11 @@ const jsonLd = {
   },
   author: {
     "@type": "Person",
-    "@id": "https://upendradasanayaka.com/#person",
+    "@id": `${AUTHOR_URL}/#person`,
     name: "Upendra Dasanayaka",
     alternateName: "King UPE",
-    url: "https://upendradasanayaka.com",
-    sameAs: ["https://github.com/KING-UPE", "https://www.linkedin.com/in/upendra-dasanayaka/"],
+    url: AUTHOR_URL,
+    sameAs: Object.values(SOCIAL_LINKS),
   },
   featureList: [
     "Peer-to-peer file transfer",
@@ -133,7 +141,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      className={`${inter.variable} h-full antialiased`}
     >
       <head>
         <script

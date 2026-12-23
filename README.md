@@ -6,11 +6,15 @@ beyond what the receiving device can store.
 
 - **Auto-discovery** — devices behind the same public IP land in the same room automatically.
 - **Join code / QR** — a 5-digit code and QR link connect devices on different networks.
+- **Private rooms** — a room that is not auto-discovered, for shared or public networks.
 - **Files and folders** — pick them, or drag a whole folder onto a device card; the
   directory structure is preserved.
 - **Send to all** — broadcast one selection to every device in the room at once.
+- **Survives network drops** — a transfer pauses and carries on after a short Wi-Fi loss
+  or a signaling server restart.
 - **Saves the best way each browser allows** — straight to disk via the File System
-  Access API (Chrome/Edge desktop), otherwise a single ZIP or a direct download.
+  Access API (Chrome/Edge desktop), otherwise as one ZIP or as separate downloads.
+  Existing files are never overwritten.
 
 ## Running locally
 
@@ -38,10 +42,18 @@ cd signaling-server && node index.js --port 3001
 
 ### Testing across devices
 
-WebRTC only works in a secure context. `localhost` counts, but a LAN IP such as
-`http://192.168.1.5:3000` does not — phones will show an "Insecure Context" warning
-and no P2P connection will form. Use an HTTPS tunnel (ngrok, Cloudflare Tunnel) to
-test on real devices.
+Open `http://<your computer's IP>:3000` on a phone on the same Wi-Fi. Plain HTTP is
+enough for transfers; only saving straight to disk, clipboard access and keeping the
+screen awake need HTTPS or `localhost`.
+
+### Tests
+
+```bash
+npm test
+```
+
+Starts real signaling server processes and checks rooms, codes, reconnects, restarts
+and malformed input.
 
 ## Configuration
 
@@ -49,31 +61,44 @@ test on real devices.
 | --- | --- | --- |
 | `NEXT_PUBLIC_SIGNALING_URL` | web | Signaling server URL. Defaults to the current hostname on port 3001. |
 | `NEXT_PUBLIC_METERED_API_KEY` | web | TURN credentials. Without it only STUN is used, so transfers fail across symmetric NATs and most mobile networks. |
-| `NEXT_PUBLIC_SITE_URL` | web | Canonical URL used for metadata and Open Graph tags. |
+| `NEXT_PUBLIC_SITE_URL` | web | Canonical URL for metadata, share tags and the sitemap. Defaults to `https://flux.upendradasanayaka.com`. |
 | `SIGNALING_PORT` / `PORT` | signaling | Listening port. `--port` on the command line wins over both. |
+| `FLUX_GRACE_MS` | signaling | How long a dropped device keeps its place. Default 15 seconds. |
+| `FLUX_EMPTY_ROOM_MS` | signaling | How long an empty room keeps its code. Default 10 minutes. |
+
+If you change the site's domain, also update the sitemap line in `public/robots.txt`.
 
 ## How it works
 
 1. Both devices connect to the signaling server, which groups them by public IP and
-   assigns the room a 5-digit PIN.
+   assigns the room a 5-digit code. WebSocket is tried first, then long polling for
+   networks that block it.
 2. The devices exchange WebRTC offers, answers and ICE candidates through that server.
-   Glare (both offering at once) is resolved by rolling back on the peer with the
-   lower socket id.
+   If both offer at once, the one with the higher id wins.
 3. Once the data channel opens, the signaling server is out of the loop. The sender
    announces the transfer, the receiver accepts and picks a destination, and the file
    is streamed in 16 KB chunks with backpressure applied via `bufferedAmountLow`.
-4. The receiver writes each chunk straight to disk where possible, and otherwise
-   buffers into a ZIP or a download.
+4. The receiver writes to disk where possible and otherwise collects the data into a ZIP
+   or a download. Every file's size is checked before it counts as received.
+5. If the direct link drops, ICE is restarted underneath the data channel and the transfer
+   continues. After 30 seconds without a link it is reported as failed on both sides.
+
+A device's id is derived from a secret kept in its tab, so it stays the same across
+reconnects and server restarts and cannot be claimed by another device.
 
 ## Layout
 
 ```
 src/app/             Next.js routes, metadata, global styles
 src/components/      RoomViewer (room + discovery), DeviceCard (per-peer transfers)
-src/lib/webrtc.ts    RTCPeerConnection + data channel wrapper
-src/lib/socket.ts    Signaling client
+src/lib/socket.ts    Signaling client: rooms, reconnects, device identity
+src/lib/peerManager.ts   One link per device: who offers, retries, who left
+src/lib/webrtc.ts    RTCPeerConnection + data channel wrapper, link recovery
 src/lib/fileTransfer.ts  Transfer protocol: FileSender / FileReceiver
+src/lib/zip.ts       Streaming ZIP writer (stored entries, ZIP64)
 src/lib/fileUtils.ts     File collection, folder traversal, path sanitizing
+src/lib/site.ts      Site URL, name and social links
+assets/              Original logo and share artwork
 signaling-server/    Standalone socket.io service (deployed separately)
 ```
 

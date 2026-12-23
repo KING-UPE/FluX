@@ -2,265 +2,110 @@
 
 import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import DeviceCard, { BroadcastRequest } from "./DeviceCard";
+import DeviceCard, { BroadcastRequest, CardStatus } from "./DeviceCard";
 import ConnectionLoader from "./ConnectionLoader";
-import { socketService, PeerInfo, ConnectionState, SignalState } from "@/lib/socket";
-import { WebRTCConnection, fetchTurnServers } from "@/lib/webrtc";
+import { socketService, ConnectionState, JoinError, RoomInfo, RoomTarget, SignalState } from "@/lib/socket";
+import { Peer, PeerManager } from "@/lib/peerManager";
+import { SavedItem } from "@/lib/fileTransfer";
 import { useAppTheme, ThemeColors, defaultTheme } from "@/lib/themeContext";
-import { toFluxFiles, supportsDirectoryInput } from "@/lib/fileUtils";
+import { toFluxFiles, supportsDirectoryInput, formatBytes } from "@/lib/fileUtils";
 
-interface PeerData {
-  id: string;
-  name: string;
-  deviceType: string;
-  rtcState: 'connecting' | 'connected' | 'failed';
-  rtc?: WebRTCConnection;
-  activeStatus?: string;
+const CODE_LENGTH = 5;
+const EMPTY_CODE: string[] = Array(CODE_LENGTH).fill('');
+
+function joinErrorText({ reason, code }: JoinError): string {
+  return reason === 'too_many_attempts'
+    ? 'Too many wrong codes. Wait a minute, then try again.'
+    : `No open room has the code ${code}. Check the code on the other device.`;
+}
+
+/** Keep ?room= in the address bar only while it leads somewhere a reload should return to. */
+function setRoomParam(code: string | null) {
+  const url = new URL(window.location.href);
+  if (code) url.searchParams.set('room', code);
+  else url.searchParams.delete('room');
+  window.history.replaceState({}, '', url.toString());
 }
 
 export default function RoomViewer() {
-  const [mounted, setMounted] = useState(false);
-  const [connectionState, setConnectionState] = useState<ConnectionState>('waking');
+  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
   const [signalState, setSignalState] = useState<SignalState>('online');
-  const [peers, setPeers] = useState<Record<string, PeerData>>({});
+  const [room, setRoom] = useState<RoomInfo | null>(null);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [peers, setPeers] = useState<Peer[]>([]);
+  const [cardStatuses, setCardStatuses] = useState<Record<string, CardStatus>>({});
+  const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [broadcast, setBroadcast] = useState<BroadcastRequest | null>(null);
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
   const [isRescanning, setIsRescanning] = useState(false);
+  const [codeDigits, setCodeDigits] = useState<string[]>(EMPTY_CODE);
   const { setTheme } = useAppTheme();
 
-  const rtcMapRef = useRef<Record<string, WebRTCConnection>>({});
-  const iceServersRef = useRef<RTCIceServer[]>([{ urls: 'stun:stun.l.google.com:19302' }]);
+  const managerRef = useRef<PeerManager | null>(null);
+  const targetRef = useRef<RoomTarget>({ kind: 'network' });
   const globalFileInputRef = useRef<HTMLInputElement>(null);
   const globalFolderInputRef = useRef<HTMLInputElement>(null);
-  const bootstrappedRef = useRef(false);
+  const codeInputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
-  const updatePeer = useCallback((id: string, update: Partial<PeerData>) => {
-    setPeers(prev => {
-      const current = prev[id];
-      if (!current) return prev;
+  // ── Session ───────────────────────────────────────────────
 
-      const hasChange = (Object.keys(update) as Array<keyof PeerData>).some(key => {
-        if (key === 'activeStatus') {
-          // 'idle', null and undefined all mean the same thing here.
-          return (current.activeStatus || 'idle') !== (update.activeStatus || 'idle');
-        }
-        return current[key] !== update[key];
-      });
+  const startSession = useCallback(() => {
+    managerRef.current?.reset();
+    const manager = new PeerManager(setPeers);
+    managerRef.current = manager;
 
-      if (!hasChange) return prev;
-      return { ...prev, [id]: { ...current, ...update } };
-    });
-  }, []);
-
-  const createRTC = useCallback((peerId: string, isInitiator: boolean, reason?: string): WebRTCConnection => {
-    if (rtcMapRef.current[peerId]) {
-      rtcMapRef.current[peerId].close(reason || 'Re-init');
-    }
-
-    const rtc = new WebRTCConnection(peerId, isInitiator, iceServersRef.current, () => {
-      console.log(`✓ P2P ready with ${peerId.slice(0,6)}`);
-      updatePeer(peerId, { rtcState: 'connected', rtc });
-    });
-
-    // addEventListener, not onconnectionstatechange: the constructor already
-    // registered a handler there and assigning would silently replace it.
-    rtc.peerConnection.addEventListener('connectionstatechange', () => {
-      const state = rtc.peerConnection.connectionState;
-      if (state === 'connected') updatePeer(peerId, { rtcState: 'connected' });
-      if (state === 'failed' || state === 'disconnected') updatePeer(peerId, { rtcState: 'failed' });
-    });
-
-    rtcMapRef.current[peerId] = rtc;
-    return rtc;
-  }, [updatePeer]);
-
-  const retryPeerConnection = useCallback((peerId: string) => {
-    updatePeer(peerId, { rtcState: 'connecting', rtc: undefined });
-    const rtc = createRTC(peerId, true, 'Manual retry');
-    updatePeer(peerId, { rtc });
-  }, [createRTC, updatePeer]);
-
-  const resetAllConnections = useCallback(() => {
-    Object.values(rtcMapRef.current).forEach(r => r.close('Signaling reconnected'));
-    rtcMapRef.current = {};
-    setPeers({});
-  }, []);
-
-  const [roomPin, setRoomPin] = useState<string>('');
-  const [manualPinInput, setManualPinInput] = useState<string[]>(Array(5).fill(''));
-  const pinInputRefs = useRef<(HTMLInputElement | null)[]>([]);
-
-  const handlePinChange = useCallback((index: number, val: string) => {
-    const digits = val.replace(/\D/g, '');
-    if (!digits) {
-      setManualPinInput(prev => {
-        const next = [...prev];
-        next[index] = '';
-        return next;
-      });
-      return;
-    }
-
-    // Typing one digit advances; pasting/autofilling several fills the rest.
-    setManualPinInput(prev => {
-      const next = [...prev];
-      for (let i = 0; i < digits.length && index + i < 5; i++) {
-        next[index + i] = digits[i];
-      }
-      return next;
-    });
-    const focusAt = Math.min(index + digits.length, 4);
-    pinInputRefs.current[focusAt]?.focus();
-  }, []);
-
-  const handlePinKeyDown = useCallback((index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace' && !manualPinInput[index] && index > 0) {
-      pinInputRefs.current[index - 1]?.focus();
-    }
-    if (e.key === 'ArrowLeft' && index > 0) pinInputRefs.current[index - 1]?.focus();
-    if (e.key === 'ArrowRight' && index < 4) pinInputRefs.current[index + 1]?.focus();
-  }, [manualPinInput]);
-
-  const handlePinPaste = useCallback((index: number, e: React.ClipboardEvent<HTMLInputElement>) => {
-    const digits = e.clipboardData.getData('text').replace(/\D/g, '');
-    if (!digits) return;
-    e.preventDefault();
-    handlePinChange(index, digits);
-  }, [handlePinChange]);
-
-  const startConnection = useCallback(async (overridePin?: string) => {
-    setConnectionState('waking');
-
-    const isAwake = await socketService.wakeServer(setConnectionState);
-    if (!isAwake) return;
-
-    // Check URL parameters for seamless QR joining
-    let targetRoom = overridePin;
-    if (!targetRoom && typeof window !== 'undefined') {
-      const urlParams = new URLSearchParams(window.location.search);
-      targetRoom = urlParams.get('room') || undefined;
-    }
-
-    socketService.connect({
-      onUserJoined: (peer: PeerInfo) => {
-        setPeers(prev => ({
-          ...prev,
-          [peer.id]: {
-            ...(prev[peer.id] || {}),
-            id: peer.id, name: peer.name, deviceType: peer.deviceType,
-            rtcState: prev[peer.id]?.rtcState || 'connecting',
-          }
-        }));
-        // A re-announce (rescan) repeats user_joined for peers we already have a
-        // live link to — tearing that down would interrupt an active transfer.
-        const existing = rtcMapRef.current[peer.id];
-        if (existing?.isOpen) return;
-        const rtc = createRTC(peer.id, true, 'New User Joined');
-        updatePeer(peer.id, { rtc });
-      },
-      onExistingUsers: (existingPeers: PeerInfo[]) => {
-        setPeers(prev => {
-          const next = { ...prev };
-          existingPeers.forEach(p => {
-            next[p.id] = {
-              ...(next[p.id] || {}),
-              id: p.id, name: p.name, deviceType: p.deviceType,
-              rtcState: next[p.id]?.rtcState || 'connecting',
-            };
-          });
-          return next;
-        });
-      },
-      onUserLeft: (leftId: string) => {
-        rtcMapRef.current[leftId]?.close('Peer left');
-        delete rtcMapRef.current[leftId];
-        setPeers(prev => {
-          const next = { ...prev };
-          delete next[leftId];
-          return next;
-        });
-      },
+    socketService.connect(targetRef.current, {
       onStateChange: setConnectionState,
       onSignalChange: setSignalState,
-      onReconnected: resetAllConnections,
-      onRoomInfo: (pin: string) => {
-        setRoomPin(pin);
-        if (typeof window !== 'undefined' && targetRoom) {
-          const url = new URL(window.location.href);
-          url.searchParams.set('room', pin);
-          window.history.replaceState({}, '', url.toString());
-        }
+      onRoomInfo: info => {
+        setRoom(info);
+        setRoomParam(info.isNetworkRoom ? null : info.pin);
       },
-      roomCode: targetRoom,
-    });
-
-    // Signaling listeners are now handled in a dedicated useEffect for proper cleanup.
-  }, [createRTC, updatePeer, resetAllConnections]);
+      onJoinError: error => {
+        targetRef.current = { kind: 'network' };
+        setJoinError(joinErrorText(error));
+      },
+      onReset: () => manager.reset(),
+      onUserJoined: peer => manager.handleUserJoined(peer),
+      onExistingUsers: list => manager.handleExistingUsers(list),
+      onUserLeft: id => manager.handleUserLeft(id),
+      onOffer: (sender, offer) => manager.handleOffer(sender, offer),
+      onAnswer: (sender, answer) => manager.handleAnswer(sender, answer),
+      onCandidate: (sender, candidate) => manager.handleCandidate(sender, candidate),
+    }, manager.loadIceServers());
+  }, []);
 
   useEffect(() => {
-    const socket = socketService.socket;
-    if (!socket) return;
+    // An invite link or QR code carries the room it leads to.
+    const invited = new URLSearchParams(window.location.search).get('room') ?? '';
+    if (/^\d{5}$/.test(invited)) targetRef.current = { kind: 'code', code: invited };
+    startSession();
 
-    const handleOffer = async ({ offer, sender }: { offer: RTCSessionDescriptionInit, sender: string }) => {
-      // Handle Glare: If we both sent an offer, the one with the "smaller" ID is the polite one.
-      const myId = socket.id || '';
-      const isPolite = myId < sender;
-      const currentRTC = rtcMapRef.current[sender];
-
-      if (currentRTC && isPolite && currentRTC.peerConnection.signalingState !== 'stable') {
-         console.log(`[SIG] Glare detected, rollback for ${sender.slice(0,6)} (Polite)`);
-         await currentRTC.peerConnection.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit);
-         await currentRTC.handleOffer(offer);
-         return;
-      }
-
-      const rtc = createRTC(sender, false, 'Incoming Offer');
-      setPeers(prev => ({
-        ...prev,
-        [sender]: {
-          ...prev[sender],
-          id: sender,
-          name: prev[sender]?.name || `Node-${sender.slice(0,4)}`,
-          deviceType: prev[sender]?.deviceType || 'device',
-          rtcState: 'connecting', rtc
-        }
-      }));
-      await rtc.handleOffer(offer);
-    };
-
-    const handleAnswer = async ({ answer, sender }: { answer: RTCSessionDescriptionInit, sender: string }) => {
-      await rtcMapRef.current[sender]?.handleAnswer(answer);
-    };
-
-    const handleIceCandidate = async ({ candidate, sender }: { candidate: RTCIceCandidateInit, sender: string }) => {
-      await rtcMapRef.current[sender]?.handleIceCandidate(candidate);
-    };
-
-    socket.on('webrtc_offer', handleOffer);
-    socket.on('webrtc_answer', handleAnswer);
-    socket.on('ice_candidate', handleIceCandidate);
-
+    // Hang up properly when the page closes. Otherwise the others only notice once
+    // their connection times out, and keep showing a device that is gone.
+    const hangUp = () => managerRef.current?.reset();
+    window.addEventListener('pagehide', hangUp);
     return () => {
-      socket.off('webrtc_offer', handleOffer);
-      socket.off('webrtc_answer', handleAnswer);
-      socket.off('ice_candidate', handleIceCandidate);
+      window.removeEventListener('pagehide', hangUp);
+      managerRef.current?.reset();
+      socketService.disconnect();
     };
-  }, [createRTC, connectionState]); // Watch connectionState to ensure listeners bind once socket is ready
+  }, [startSession]);
 
-  const handleExitRoom = useCallback(() => {
-    Object.values(rtcMapRef.current).forEach(r => r.close('Exit Room'));
-    rtcMapRef.current = {};
-    setPeers({});
-    setRoomPin('');
-    setManualPinInput(Array(5).fill(''));
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('room');
-      window.history.replaceState({}, '', url.toString());
-    }
-    socketService.disconnect();
-    setTimeout(() => startConnection(), 100);
-  }, [startConnection]);
+  const activeStatuses = useMemo(() => peers.map(p => cardStatuses[p.id] ?? 'idle'), [peers, cardStatuses]);
+  const hasActiveTransfer = activeStatuses.some(s => s === 'sending' || s === 'receiving');
+
+  const switchRoom = useCallback((target: RoomTarget) => {
+    if (hasActiveTransfer && !window.confirm('A transfer is still running. Leave this room and stop it?')) return;
+    setJoinError(null);
+    setCodeDigits(EMPTY_CODE);
+    targetRef.current = target;
+    socketService.switchRoom(target);
+  }, [hasActiveTransfer]);
+
+  const setCardStatus = useCallback((id: string, status: CardStatus) => {
+    setCardStatuses(prev => (prev[id] === status ? prev : { ...prev, [id]: status }));
+  }, []);
 
   const handleRescan = useCallback(() => {
     setIsRescanning(true);
@@ -268,11 +113,46 @@ export default function RoomViewer() {
     setTimeout(() => setIsRescanning(false), 1200);
   }, []);
 
-  const peerList = useMemo(() => Object.values(peers), [peers]);
-  const hasActiveTransfer = useMemo(
-    () => peerList.some(p => p.activeStatus === 'sending' || p.activeStatus === 'receiving'),
-    [peerList]
-  );
+  // ── Join code input ───────────────────────────────────────
+
+  const handleCodeChange = (index: number, value: string) => {
+    const digits = value.replace(/\D/g, '');
+    setJoinError(null);
+    // Typing one digit advances; pasting/autofilling several fills the rest.
+    setCodeDigits(prev => {
+      const next = [...prev];
+      if (!digits) next[index] = '';
+      for (let i = 0; i < digits.length && index + i < CODE_LENGTH; i++) next[index + i] = digits[i];
+      return next;
+    });
+    if (digits) codeInputRefs.current[Math.min(index + digits.length, CODE_LENGTH - 1)]?.focus();
+  };
+
+  const handleCodeKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' && !codeDigits[index] && index > 0) codeInputRefs.current[index - 1]?.focus();
+    if (e.key === 'ArrowLeft' && index > 0) codeInputRefs.current[index - 1]?.focus();
+    if (e.key === 'ArrowRight' && index < CODE_LENGTH - 1) codeInputRefs.current[index + 1]?.focus();
+  };
+
+  const handleCodePaste = (index: number, e: React.ClipboardEvent<HTMLInputElement>) => {
+    const digits = e.clipboardData.getData('text').replace(/\D/g, '');
+    if (!digits) return;
+    e.preventDefault();
+    handleCodeChange(index, digits);
+  };
+
+  const enteredCode = codeDigits.join('');
+  const handleJoin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (enteredCode.length !== CODE_LENGTH) return;
+    if (enteredCode === room?.pin) {
+      setJoinError('That is the code of the room you are already in.');
+      return;
+    }
+    switchRoom({ kind: 'code', code: enteredCode });
+  };
+
+  // ── While something is moving ─────────────────────────────
 
   // Only interrupt a page close when there is something to lose. The old
   // unconditional guard nagged on every navigation away from an idle room.
@@ -286,58 +166,58 @@ export default function RoomViewer() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasActiveTransfer]);
 
+  // A phone that dims and locks suspends the page and kills the transfer.
   useEffect(() => {
-    // Guarded so React 19 StrictMode's double-mount does not open two sockets.
-    if (!bootstrappedRef.current) {
-      bootstrappedRef.current = true;
-      // Fetch TURN credentials before starting any P2P connections
-      fetchTurnServers().then(servers => {
-        iceServersRef.current = servers;
-        startConnection();
-      });
-    }
-
-    // Deliberate: the room UI reads window APIs, so it must not render on the server.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setMounted(true);
-    return () => {
-      Object.values(rtcMapRef.current).forEach(r => r.close());
-      socketService.disconnect();
+    if (!hasActiveTransfer || !('wakeLock' in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let finished = false;
+    const acquire = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (finished) void next.release();
+        else lock = next;
+      } catch {} // refused in battery saver mode, which is fine
     };
-  }, [startConnection]);
+    void acquire();
+    // The browser drops the lock whenever the page is hidden.
+    document.addEventListener('visibilitychange', acquire);
+    return () => {
+      finished = true;
+      document.removeEventListener('visibilitychange', acquire);
+      void lock?.release().catch(() => {});
+    };
+  }, [hasActiveTransfer]);
 
-  useEffect(() => {
-    // Alone in the room? Drop ?room= so a refresh falls back to auto-discovery.
-    if (!mounted || connectionState !== 'connected' || peerList.length > 0) return;
-    const url = new URL(window.location.href);
-    if (!url.searchParams.has('room')) return;
-    url.searchParams.delete('room');
-    window.history.replaceState({}, '', url.toString());
-  }, [peerList.length, connectionState, mounted]);
+  // ── Received files ────────────────────────────────────────
+  // Kept here rather than on the device card, so they can still be saved after
+  // the sender has closed the page.
 
-  // ── Theme computation (must be before early returns to honour Rules of Hooks) ──
+  const addSavedItem = useCallback((item: SavedItem) => setSavedItems(prev => [...prev, item]), []);
+  const dismissSavedItems = () => {
+    savedItems.forEach(item => URL.revokeObjectURL(item.url));
+    setSavedItems([]);
+  };
+
+  // ── Theme ─────────────────────────────────────────────────
   const computedTheme = useMemo((): ThemeColors => {
-    const activePeers = Object.values(peers);
     if (connectionState !== 'connected') {
       return { themeText: "text-amber-400", themeBg: "bg-amber-400", themeBorder: "border-amber-400", themeShadow: "shadow-[0_0_10px_#f59e0b]", themeHover: "hover:bg-amber-400 hover:text-black hover:shadow-[0_0_15px_#f59e0b] hover:border-transparent", glowColor: "bg-amber-400/20", accent: "#f59e0b" };
-    } else if (activePeers.some(p => p.activeStatus === 'error' || p.rtcState === 'failed')) {
+    } else if (activeStatuses.includes('error') || peers.some(p => p.state === 'failed')) {
       return { themeText: "text-red-500", themeBg: "bg-red-500", themeBorder: "border-red-500", themeShadow: "shadow-[0_0_10px_#ef4444]", themeHover: "hover:bg-red-500 hover:text-black hover:shadow-[0_0_15px_#ef4444] hover:border-transparent", glowColor: "bg-red-500/20", accent: "#ef4444" };
-    } else if (activePeers.some(p => p.activeStatus === 'incoming_req')) {
+    } else if (activeStatuses.includes('incoming_req')) {
       return { themeText: "text-purple-500", themeBg: "bg-purple-500", themeBorder: "border-purple-500", themeShadow: "shadow-[0_0_10px_#a855f7]", themeHover: "hover:bg-purple-500 hover:text-black hover:shadow-[0_0_15px_#a855f7] hover:border-transparent", glowColor: "bg-purple-500/30", accent: "#a855f7" };
-    } else if (activePeers.some(p => p.activeStatus === 'done')) {
+    } else if (activeStatuses.includes('done')) {
       return { themeText: "text-green-500", themeBg: "bg-green-500", themeBorder: "border-green-500", themeShadow: "shadow-[0_0_10px_#4ade80]", themeHover: "hover:bg-green-400 hover:text-black hover:shadow-[0_0_15px_#4ade80] hover:border-transparent", glowColor: "bg-green-500/20", accent: "#4ade80" };
-    } else if (activePeers.some(p => p.activeStatus === 'sending' || p.activeStatus === 'receiving')) {
+    } else if (hasActiveTransfer) {
       return { themeText: "text-neon-blue", themeBg: "bg-neon-blue", themeBorder: "border-neon-blue", themeShadow: "shadow-[0_0_10px_#00f0ff]", themeHover: "hover:bg-neon-blue hover:text-black hover:shadow-[0_0_15px_#00f0ff] hover:border-transparent", glowColor: "bg-neon-blue/40 animate-pulse", accent: "#00f0ff" };
     }
     return defaultTheme;
-  }, [connectionState, peers]);
+  }, [connectionState, peers, activeStatuses, hasActiveTransfer]);
 
-  // Sync into global context BEFORE early returns
   useEffect(() => { setTheme(computedTheme); }, [computedTheme, setTheme]);
 
-  const roomUrl = roomPin && typeof window !== 'undefined'
-    ? `${window.location.origin}/?room=${roomPin}`
-    : '';
+  const roomUrl = room ? `${window.location.origin}/?room=${room.pin}` : '';
 
   const copyToClipboard = useCallback(async (value: string, kind: 'code' | 'link') => {
     if (!value) return;
@@ -358,15 +238,8 @@ export default function RoomViewer() {
     setTimeout(() => setCopied(null), 1800);
   }, []);
 
-  if (!mounted) return null;
-  if (connectionState !== 'connected') {
-    return <ConnectionLoader state={connectionState} onRetry={startConnection} />;
-  }
-
-  // Safe to read browser APIs directly: nothing below renders on the server.
-  const isSecure = window.isSecureContext;
-  const canPickFolder = supportsDirectoryInput();
-  const inRoom = peerList.length > 0;
+  const isConnected = connectionState === 'connected';
+  const inRoom = peers.length > 0;
 
   // Destructure computed theme for use in JSX
   const { themeText, themeBg, themeBorder, themeShadow, themeHover, glowColor } = computedTheme;
@@ -398,29 +271,28 @@ export default function RoomViewer() {
       <div className="flex items-center gap-3 bg-white/5 border border-white/10 px-4 py-2 rounded-full glass-panel">
         <div className={`w-2 h-2 rounded-full animate-pulse transition-all duration-500 ${
           signalState === 'online' ? `${themeBg} ${themeShadow}`
-            : signalState === 'reconnecting' ? 'bg-amber-400 shadow-[0_0_10px_#f59e0b]'
-            : 'bg-red-500 shadow-[0_0_10px_#ef4444]'
+            : 'bg-amber-400 shadow-[0_0_10px_#f59e0b]'
         }`} />
         <span className="text-xs text-white/70 font-medium">
            {signalState === 'online'
-             ? (socketService.myDeviceInfo?.name || "Connecting...")
-             : signalState === 'reconnecting' ? 'Reconnecting…' : 'Signal lost'}
+             ? (isConnected ? socketService.deviceName : "Connecting...")
+              : 'Reconnecting…'}
         </span>
       </div>
     </header>
 
+    {!isConnected ? <ConnectionLoader state={connectionState} onRetry={startSession} /> : (
     <div className="w-full max-w-6xl mx-auto py-1 px-6">
-      {!isSecure && (
+      {typeof RTCPeerConnection === 'undefined' && (
         <div className="mb-6 p-4 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-start gap-4">
           <div className="bg-amber-500/20 p-2 rounded-lg">
             <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           </div>
           <div>
-            <h4 className="text-amber-400 font-bold text-sm">Insecure Context Detected</h4>
+            <h4 className="text-amber-400 font-bold text-sm">This browser cannot connect directly</h4>
             <p className="text-white/60 text-xs leading-relaxed mt-1">
-              WebRTC (P2P) is disabled by your browser on non-HTTPS origins.
-              <br />
-              <span className="font-semibold text-white/80">Fix:</span> Use <code className="bg-white/10 px-1 rounded">https://</code> or a tunnel such as ngrok to test on mobile.
+              Direct transfers (WebRTC) are missing or switched off here. Try Chrome, Edge, Firefox or Safari,
+              and check for a privacy extension that blocks WebRTC.
             </p>
           </div>
         </div>
@@ -430,9 +302,7 @@ export default function RoomViewer() {
         <div className="mb-6 p-4 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center gap-4">
           <div className="w-4 h-4 border-2 border-amber-400/30 border-t-amber-400 rounded-full animate-spin shrink-0" />
           <p className="text-white/70 text-xs leading-relaxed">
-            {signalState === 'reconnecting'
-              ? 'Lost the signaling server. Transfers already running keep going; new devices will not appear until this reconnects.'
-              : 'Could not reach the signaling server. Reload the page to try again.'}
+            Lost contact with the Flux server. Running transfers keep going; new devices appear once it is back.
           </p>
         </div>
       )}
@@ -441,7 +311,34 @@ export default function RoomViewer() {
 
         {/* Left Side: Dynamic Workspace */}
         <div className="flex flex-col flex-1 w-full min-w-0">
-          {peerList.length > 1 && (
+          {savedItems.length > 0 && (
+            <div className="flex flex-col gap-2 rounded-2xl bg-green-500/5 border border-green-500/20 p-4 mb-6 flux-pop">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-green-400/90 text-sm font-semibold">Ready to save</h2>
+                <button onClick={dismissSavedItems} className="text-white/50 hover:text-white/80 text-xs transition-colors px-2 py-1">
+                  Clear
+                </button>
+              </div>
+              <div className="flex flex-col gap-2 max-h-60 overflow-y-auto">
+                {savedItems.map(item => (
+                  <a
+                    key={item.url}
+                    href={item.url}
+                    download={item.name}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-white/5 border border-white/10 hover:bg-green-500/20 hover:border-green-500/40 transition-all"
+                  >
+                    <span className="text-white/80 text-sm truncate" title={item.name}>{item.name}</span>
+                    <span className="text-white/40 text-xs shrink-0">{formatBytes(item.size)}</span>
+                  </a>
+                ))}
+              </div>
+              <p className="text-white/40 text-xs leading-relaxed">
+                Tap a file if your browser did not download it by itself. Clearing the list removes files you have not saved.
+              </p>
+            </div>
+          )}
+
+          {peers.length > 1 && (
             <div className="flex justify-start mb-6">
               <input type="file" multiple ref={globalFileInputRef} onChange={handleGlobalSend} className="hidden" />
               <input type="file" {...{webkitdirectory: "", directory: ""} as Record<string, string>} multiple ref={globalFolderInputRef} onChange={handleGlobalSend} className="hidden" />
@@ -453,7 +350,7 @@ export default function RoomViewer() {
                   <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 2L11 13"/><path d="M22 2L15 22L11 13L2 9L22 2Z"/></svg>
                   Send to All
                 </button>
-                {canPickFolder && (
+                {supportsDirectoryInput() && (
                   <button
                     onClick={() => globalFolderInputRef.current?.click()}
                     className={`flex items-center gap-2 bg-transparent border ${themeBorder} ${themeText} font-semibold px-5 py-2.5 rounded-xl transition-all duration-300 ${themeHover} shadow-lg`}
@@ -466,19 +363,23 @@ export default function RoomViewer() {
             </div>
           )}
 
-          {peerList.length === 0 ? (
+          {peers.length === 0 ? (
             <div className="flex flex-col items-center justify-center p-10 bg-white/[0.02] border border-white/5 rounded-3xl relative overflow-hidden transition-all hover:bg-white/[0.03] flex-1 min-h-[500px]">
                <div className="absolute top-0 left-0 w-full h-[1px] bg-gradient-to-r from-transparent via-neon-blue to-transparent opacity-30" />
                <div className="w-24 h-24 rounded-full border-2 border-dashed border-white/20 animate-[spin_4s_linear_infinite] flex items-center justify-center mb-8 relative">
                 <div className="w-3 h-3 bg-neon-blue rounded-full absolute top-1 blur-[1px]" />
               </div>
-              <h2 className="text-3xl font-semibold text-white mb-4">Scanning Network...</h2>
+              <h2 className="text-3xl font-semibold text-white mb-4">{room?.isNetworkRoom ? 'Scanning Network...' : 'Waiting for Devices...'}</h2>
               <p className="text-white/40 max-w-sm text-center leading-relaxed text-lg">
-                Open FLUX on another device connected to the exact same Wi-Fi network.
+                {room?.isNetworkRoom
+                  ? 'Open FLUX on another device connected to the exact same Wi-Fi network.'
+                  : 'Share the code, link or QR code. Anyone who has it can join this room.'}
               </p>
-              <p className="text-white/25 max-w-sm text-center leading-relaxed text-sm mt-3">
-                On a different network? Scan the QR code or type the join code from the other device.
-              </p>
+              {room?.isNetworkRoom && (
+                <p className="text-white/40 max-w-sm text-center leading-relaxed text-sm mt-3">
+                  On a different network? Scan the QR code or type the join code from the other device.
+                </p>
+              )}
               <button
                 onClick={handleRescan}
                 disabled={isRescanning}
@@ -490,13 +391,15 @@ export default function RoomViewer() {
             </div>
           ) : (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-8 auto-rows-max">
-              {peerList.map(peer => (
+              {peers.map(peer => (
                 <DeviceCard
                   key={peer.id}
                   peer={peer}
                   broadcast={broadcast}
-                  onStatusChange={(status) => updatePeer(peer.id, { activeStatus: status })}
-                  onRetryConnection={() => retryPeerConnection(peer.id)}
+                  status={cardStatuses[peer.id] ?? 'idle'}
+                  onStatusChange={(status) => setCardStatus(peer.id, status)}
+                  onRetryConnection={() => managerRef.current?.retry(peer.id)}
+                  onFileSaved={addSavedItem}
                 />
               ))}
             </div>
@@ -510,9 +413,11 @@ export default function RoomViewer() {
         {/* Right Side: Persistent Manual Pin Side */}
         <div className="flex flex-col items-center justify-center p-6 lg:p-8 bg-white/[0.02] border border-white/5 rounded-3xl w-full lg:w-[320px] xl:w-[360px] flex-shrink-0 relative transition-all hover:bg-white/[0.03] min-h-[500px]">
            <div className="absolute top-0 left-0 w-full h-[1px] bg-gradient-to-r from-transparent via-white/10 to-transparent" />
-           <h3 className="text-white/60 font-medium mb-8 uppercase tracking-widest text-xs">Room Invite</h3>
+           <h2 className="text-white/60 font-medium mb-8 uppercase tracking-widest text-xs">
+             {room?.isNetworkRoom ? 'Your Network Room' : 'Private Room'}
+           </h2>
 
-           {roomPin ? (
+           {room ? (
              <div className="flex flex-col gap-6 items-center w-full justify-center">
                <div className="p-4 bg-white rounded-2xl shadow-[0_0_30px_rgba(255,255,255,0.1)]">
                  <QRCodeSVG value={roomUrl} size={110} />
@@ -520,11 +425,11 @@ export default function RoomViewer() {
                <div className="flex flex-col items-center w-full">
                  <p className="text-white/40 text-[10px] uppercase tracking-widest mb-2 font-semibold">Join Code</p>
                  <button
-                   onClick={() => copyToClipboard(roomPin, 'code')}
+                   onClick={() => copyToClipboard(room.pin, 'code')}
                    title="Copy join code"
                    className="group text-4xl font-mono text-white tracking-widest px-5 py-2.5 bg-white/5 border border-white/10 rounded-2xl shadow-inner hover:border-white/25 transition-colors flex items-center gap-3"
                  >
-                   {roomPin}
+                   {room.pin}
                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-white/25 group-hover:text-white/60 transition-colors"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                  </button>
                  <button
@@ -541,50 +446,63 @@ export default function RoomViewer() {
 
            <div className="w-full h-px bg-white/5 my-8" />
 
-           {inRoom ? (
-              <div className="w-full relative flex flex-col items-center mt-2">
-                 <button
-                  onClick={handleExitRoom}
-                  className="w-full bg-red-500/10 border border-red-500/20 text-red-400 font-bold py-3.5 rounded-xl hover:bg-red-500 hover:text-white transition-all duration-300 shadow-xl tracking-wide uppercase text-sm flex items-center justify-center gap-2"
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-                  Exit Room
-                </button>
-              </div>
-           ) : (
-             <>
-               <h3 className="text-white/40 text-[10px] uppercase tracking-widest mb-6 font-semibold text-center">Manually Enter Code</h3>
-               <div className="w-full relative flex flex-col items-center gap-6">
-                  <div className="flex gap-2 w-full justify-center">
-                    {manualPinInput.map((p, i) => (
-                      <input
-                        key={i}
-                        ref={el => { pinInputRefs.current[i] = el; }}
-                        value={p}
-                        onChange={e => handlePinChange(i, e.target.value)}
-                        onKeyDown={e => handlePinKeyDown(i, e)}
-                        onPaste={e => handlePinPaste(i, e)}
-                        onFocus={e => e.target.select()}
-                        inputMode="numeric"
-                        autoComplete={i === 0 ? "one-time-code" : "off"}
-                        aria-label={`Join code digit ${i + 1}`}
-                        className="w-10 h-12 bg-black/40 border border-white/10 rounded-xl text-center text-xl font-mono text-white focus:outline-none focus:border-neon-blue focus:ring-1 focus:ring-neon-blue/50 transition-all shadow-inner"
-                      />
-                    ))}
-                  </div>
-                  <button
-                    onClick={() => { const full = manualPinInput.join(''); if(full.length === 5) startConnection(full); }}
-                    disabled={manualPinInput.join('').length !== 5}
-                    className="w-full bg-white/10 text-white font-bold py-3.5 rounded-xl disabled:opacity-30 disabled:cursor-not-allowed hover:bg-neon-blue hover:text-black transition-all duration-300 shadow-xl tracking-wide uppercase text-sm"
-                  >
-                    Join
-                  </button>
-               </div>
-             </>
+           <form onSubmit={handleJoin} className="w-full flex flex-col items-center gap-6">
+             <h3 className="text-white/50 text-[10px] uppercase tracking-widest font-semibold text-center">Join Another Room</h3>
+             <div className="flex gap-2 w-full justify-center">
+               {codeDigits.map((digit, i) => (
+                 <input
+                   key={i}
+                   ref={el => { codeInputRefs.current[i] = el; }}
+                   value={digit}
+                   onChange={e => handleCodeChange(i, e.target.value)}
+                   onKeyDown={e => handleCodeKeyDown(i, e)}
+                   onPaste={e => handleCodePaste(i, e)}
+                   onFocus={e => e.target.select()}
+                   inputMode="numeric"
+                   autoComplete={i === 0 ? "one-time-code" : "off"}
+                   aria-label={`Join code digit ${i + 1}`}
+                   aria-invalid={!!joinError}
+                   className="w-10 h-12 bg-black/40 border border-white/10 rounded-xl text-center text-xl font-mono text-white focus:outline-none focus:border-neon-blue focus:ring-1 focus:ring-neon-blue/50 transition-all shadow-inner"
+                 />
+               ))}
+             </div>
+             {joinError && <p role="alert" className="text-red-400 text-sm text-center leading-relaxed -my-2">{joinError}</p>}
+             <button
+               type="submit"
+               disabled={enteredCode.length !== CODE_LENGTH || signalState !== 'online'}
+               className="w-full bg-white/10 text-white font-bold py-3.5 rounded-xl disabled:opacity-30 disabled:cursor-not-allowed hover:bg-neon-blue hover:text-black transition-all duration-300 shadow-xl tracking-wide uppercase text-sm"
+             >
+               Join
+             </button>
+           </form>
+
+           {room && !room.isNetworkRoom && (
+             <button
+               onClick={() => switchRoom({ kind: 'network' })}
+               className="w-full mt-4 bg-red-500/10 border border-red-500/20 text-red-400 font-bold py-3.5 rounded-xl hover:bg-red-500 hover:text-white transition-all duration-300 shadow-xl tracking-wide uppercase text-sm flex items-center justify-center gap-2"
+             >
+               <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+               Exit Room
+             </button>
+           )}
+
+           {room?.isNetworkRoom && room.canGoPrivate && (
+             <div className="w-full mt-6 flex flex-col items-center gap-2">
+               <button
+                 onClick={() => switchRoom({ kind: 'private' })}
+                 className="text-white/60 hover:text-white text-sm font-medium underline underline-offset-4 transition-colors py-1"
+               >
+                 {inRoom ? 'Leave for a private room' : 'Open a private room'}
+               </button>
+               <p className="text-white/40 text-xs text-center leading-relaxed">
+                 Devices on your internet connection join this room by themselves. A private room needs the code.
+               </p>
+             </div>
            )}
         </div>
       </div>
     </div>
+    )}
     </>
   );
 }

@@ -70,6 +70,15 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || 'download';
 }
 
+/** "Trip/a.jpg" with n = 2 becomes "Trip/a (2).jpg"; n = 0 leaves it unchanged. */
+export function numberedPath(path: string, n: number): string {
+  if (n === 0) return path;
+  const slash = path.lastIndexOf('/') + 1;
+  const dot = path.lastIndexOf('.');
+  const end = dot > slash ? dot : path.length;
+  return `${path.slice(0, end)} (${n})${path.slice(end)}`;
+}
+
 // ── Capability probes ───────────────────────────────────────
 
 /** Chrome/Edge desktop can stream straight to disk. Safari/Firefox/mobile cannot. */

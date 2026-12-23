@@ -1,4 +1,4 @@
-import { socketService } from './socket';
+import type { SignalEvent, TaggedCandidate, TaggedDescription } from './socket';
 
 export type ChunkData = ArrayBuffer | string;
 
@@ -9,263 +9,307 @@ export type ChunkData = ArrayBuffer | string;
  */
 export const DC_LOW_WATER = 256 * 1024;
 
-// ── Cached ICE servers (fetched once, reused for all connections) ──
+// ── ICE servers ─────────────────────────────────────────────
+
+const STUN_ONLY: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+const TURN_TIMEOUT = 5_000;
+/** Browsers slow down noticeably from five ICE servers on, so keep it to 1 + 3. */
+const MAX_TURN_SERVERS = 3;
+
 let cachedIceServers: RTCIceServer[] | null = null;
 
-/**
- * Fetch TURN server credentials from Metered.ca free API.
- * Call this once at app startup — results are cached globally.
- */
-export async function fetchTurnServers(): Promise<RTCIceServer[]> {
-  if (cachedIceServers) return cachedIceServers;
+function firstUrl(server: RTCIceServer): string {
+  return Array.isArray(server.urls) ? server.urls[0] ?? '' : server.urls;
+}
 
-  const fallback: RTCIceServer[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ];
-
-  const apiKey = process.env.NEXT_PUBLIC_METERED_API_KEY;
-  if (!apiKey) {
-    console.warn('[TURN] No NEXT_PUBLIC_METERED_API_KEY set — using STUN only (P2P will fail across NATs)');
-    cachedIceServers = fallback;
-    return fallback;
-  }
-
-  try {
-    const resp = await fetch(
-      `https://flux.metered.live/api/v1/turn/credentials?apiKey=${apiKey}`
-    );
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const servers: RTCIceServer[] = await resp.json();
-    console.log(`[TURN] Fetched ${servers.length} ICE servers from Metered.ca`);
-    cachedIceServers = [...fallback, ...servers];
-    return cachedIceServers;
-  } catch (e) {
-    console.error('[TURN] Failed to fetch TURN credentials, falling back to STUN:', e);
-    cachedIceServers = fallback;
-    return fallback;
-  }
+/** Prefer one relay per transport: UDP is fastest, TLS on 443 passes most firewalls. */
+function pickTurnServers(servers: RTCIceServer[]): RTCIceServer[] {
+  const turn = servers.filter(s => /^turns?:/.test(firstUrl(s)));
+  const kindOf = (s: RTCIceServer) => {
+    const url = firstUrl(s);
+    if (url.startsWith('turns:')) return 'tls';
+    return url.includes('transport=tcp') ? 'tcp' : 'udp';
+  };
+  const picked = ['udp', 'tls', 'tcp']
+    .map(kind => turn.find(s => kindOf(s) === kind))
+    .filter((s): s is RTCIceServer => !!s);
+  return picked.slice(0, MAX_TURN_SERVERS);
 }
 
 /**
- * WebRTC connection for direct peer-to-peer file transfer.
- * Uses TURN relay when direct P2P fails (mobile, cellular, symmetric NAT).
+ * Fetch TURN relay credentials from Metered.ca. Never rejects and never hangs:
+ * a slow or failing TURN service must not keep the app from connecting at all.
+ */
+export async function fetchIceServers(): Promise<RTCIceServer[]> {
+  if (cachedIceServers) return cachedIceServers;
+
+  const apiKey = process.env.NEXT_PUBLIC_METERED_API_KEY;
+  if (!apiKey) {
+    console.warn('[TURN] No NEXT_PUBLIC_METERED_API_KEY set. Using STUN only, so some networks will not connect.');
+    return STUN_ONLY;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT);
+  try {
+    const resp = await fetch(
+      `https://flux.metered.live/api/v1/turn/credentials?apiKey=${apiKey}`,
+      { signal: controller.signal }
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const servers: RTCIceServer[] = await resp.json();
+    cachedIceServers = [...STUN_ONLY, ...pickTurnServers(servers)];
+    return cachedIceServers;
+  } catch (e) {
+    // Not cached, so the next connection attempt gets another chance at TURN.
+    console.error('[TURN] Could not get relay credentials, using STUN only:', e);
+    return STUN_ONLY;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── Connection ──────────────────────────────────────────────
+
+/** ICE often heals by itself within a moment, so wait before renegotiating. */
+const RESTART_DELAY = 2_500;
+const RESTART_INTERVAL = 6_000;
+/** Give up on a broken link after this long and fail its transfers. */
+const RECOVERY_DEADLINE = 30_000;
+
+export type LinkState = 'connected' | 'reconnecting';
+
+export interface WebRTCOptions {
+  peerId: string;
+  /** The initiator makes the offers, for the first connection and for repairs. */
+  isInitiator: boolean;
+  /** Shared by both ends, so messages from an abandoned attempt can be ignored. */
+  sid: string;
+  iceServers: RTCIceServer[];
+  signal: (event: SignalEvent, payload: object) => void;
+  onLinkChange: (state: LinkState) => void;
+}
+
+/**
+ * One direct link to one device, with a data channel for control messages and
+ * file chunks. Survives short network losses by restarting ICE underneath the
+ * channel; transfers simply pause and carry on.
  */
 export class WebRTCConnection {
-  public peerConnection: RTCPeerConnection;
-  public peerId: string;
-  public dataChannel: RTCDataChannel | null = null;
-  private iceCandidateQueue: RTCIceCandidateInit[] = [];
-  private messageQueue: ChunkData[] = [];
-  private onDataCallbacks: ((data: ChunkData) => void)[] = [];
-  private onCloseCallbacks: (() => void)[] = [];
-  private onOpenCallback: (() => void) | null;
+  public readonly peerId: string;
+  public readonly sid: string;
+  public readonly isInitiator: boolean;
+  public readonly createdAt = Date.now();
+  public readonly dataChannel: RTCDataChannel;
+
+  private pc: RTCPeerConnection;
+  private options: WebRTCOptions;
+  private offerSeq = 0;
+  private pendingCandidates: RTCIceCandidateInit[] = [];
+
+  private listeners: Array<(data: ChunkData) => void> = [];
+  /** Messages that arrive before the card has attached its receiver. */
+  private unread: ChunkData[] = [];
+  private closeListeners: Array<() => void> = [];
+
+  private wasOpen = false;
   private closed = false;
+  private recovering = false;
+  private recoveryTimers: Array<ReturnType<typeof setTimeout>> = [];
 
-  constructor(peerId: string, isInitiator: boolean, iceServers: RTCIceServer[], onOpen?: () => void) {
-    this.peerId = peerId;
-    this.onOpenCallback = onOpen || null;
+  constructor(options: WebRTCOptions) {
+    this.options = options;
+    this.peerId = options.peerId;
+    this.sid = options.sid;
+    this.isInitiator = options.isInitiator;
 
-    this.peerConnection = new RTCPeerConnection({
-      iceServers,
-      iceCandidatePoolSize: 10,
+    this.pc = new RTCPeerConnection({ iceServers: options.iceServers });
+    this.pc.addEventListener('connectionstatechange', () => this.handleConnectionState());
+    this.pc.addEventListener('icecandidate', e => {
+      if (e.candidate) this.sendSignal('ice_candidate', 'candidate', e.candidate.toJSON());
     });
 
-    // addEventListener (not onconnectionstatechange) so callers can attach their
-    // own handler without silently detaching this one.
-    this.peerConnection.addEventListener('connectionstatechange', () => {
-      const state = this.peerConnection.connectionState;
-      console.log(`[P2P ${this.peerId.slice(0,6)}] Connection State: ${state}`);
-      // 'disconnected' is often transient and recovers, so it is not fatal here.
-      if (state === 'failed' || state === 'closed') this.notifyClosed();
-    });
+    // Both ends declare the same channel. Announcing it from one end only breaks
+    // when both devices start connecting at the same moment.
+    this.dataChannel = this.pc.createDataChannel('flux', { negotiated: true, id: 0, ordered: true });
+    this.setupDataChannel(this.dataChannel);
 
-    this.peerConnection.oniceconnectionstatechange = () => {
-      const state = this.peerConnection.iceConnectionState;
-      console.log(`[ICE ${this.peerId.slice(0,6)}] ICE State: ${state}`);
-    };
+    if (options.isInitiator) void this.sendOffer(false);
+  }
 
-    this.peerConnection.onsignalingstatechange = () => {
-      console.log(`[SIG ${this.peerId.slice(0,6)}] Signaling: ${this.peerConnection.signalingState}`);
-    };
+  // ── Negotiation ───────────────────────────────────────────
 
-    this.peerConnection.onicecandidateerror = (e: RTCPeerConnectionIceErrorEvent) => {
-      // Error 701 = STUN host lookup received error (often just no internet).
-      // We silence this to keep logs clean for LAN-only mode.
-      if (e.errorCode === 701) {
-        console.warn(`[ICE ${this.peerId.slice(0,6)}] STUN lookup failed (offline/LAN-only mode)`);
-      } else {
-        console.error(`[ICE ${this.peerId.slice(0,6)}] Candidate Error:`, e.errorCode, e.errorText, e.url);
-      }
-    };
+  private sendSignal(event: SignalEvent, key: string, value: object, seq?: number) {
+    this.options.signal(event, { to: this.peerId, [key]: { ...value, sid: this.sid, seq } });
+  }
 
-    if (isInitiator) {
-      this.dataChannel = this.peerConnection.createDataChannel('flux', {
-        ordered: true,
-      });
-      this.dataChannel.bufferedAmountLowThreshold = DC_LOW_WATER;
-      this.setupDataChannel(this.dataChannel);
-
-      this.peerConnection.createOffer().then(offer => {
-        return this.peerConnection.setLocalDescription(offer);
-      }).then(() => {
-        socketService.socket?.emit('webrtc_offer', {
-          offer: this.peerConnection.localDescription,
-          to: this.peerId,
-        });
-      });
-    } else {
-      this.peerConnection.ondatachannel = (e) => {
-        this.dataChannel = e.channel;
-        this.dataChannel.bufferedAmountLowThreshold = DC_LOW_WATER;
-        this.setupDataChannel(this.dataChannel);
-      };
+  private async sendOffer(iceRestart: boolean) {
+    const seq = ++this.offerSeq;
+    try {
+      const offer = await this.pc.createOffer({ iceRestart });
+      if (this.closed || seq !== this.offerSeq) return;
+      await this.pc.setLocalDescription(offer);
+      this.sendSignal('webrtc_offer', 'offer', { type: offer.type, sdp: offer.sdp }, seq);
+    } catch (e) {
+      if (!this.closed) console.error(`[P2P ${this.peerId.slice(0, 6)}] Could not create an offer:`, e);
     }
+  }
 
-    this.peerConnection.onicecandidate = (e) => {
-      if (e.candidate) {
-        socketService.socket?.emit('ice_candidate', {
-          candidate: e.candidate,
-          to: this.peerId,
-        });
-      }
+  public async handleOffer(offer: TaggedDescription) {
+    try {
+      await this.pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
+      this.flushCandidates();
+      const answer = await this.pc.createAnswer();
+      await this.pc.setLocalDescription(answer);
+      this.sendSignal('webrtc_answer', 'answer', { type: answer.type, sdp: answer.sdp }, offer.seq);
+    } catch (e) {
+      if (!this.closed) console.error(`[P2P ${this.peerId.slice(0, 6)}] Could not answer an offer:`, e);
+    }
+  }
+
+  public async handleAnswer(answer: TaggedDescription) {
+    // An answer to an offer we have since replaced would corrupt the new one.
+    if (answer.seq !== this.offerSeq || this.pc.signalingState !== 'have-local-offer') return;
+    try {
+      await this.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      this.flushCandidates();
+    } catch (e) {
+      if (!this.closed) console.error(`[P2P ${this.peerId.slice(0, 6)}] Could not apply an answer:`, e);
+    }
+  }
+
+  public handleCandidate(candidate: TaggedCandidate) {
+    const init: RTCIceCandidateInit = {
+      candidate: candidate.candidate,
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+      usernameFragment: candidate.usernameFragment,
     };
+    if (!this.pc.remoteDescription) this.pendingCandidates.push(init);
+    else this.addCandidate(init);
+  }
+
+  private flushCandidates() {
+    this.pendingCandidates.splice(0).forEach(c => this.addCandidate(c));
+  }
+
+  private addCandidate(candidate: RTCIceCandidateInit) {
+    // Leftovers from before an ICE restart are rejected here, which is harmless.
+    this.pc.addIceCandidate(candidate).catch(() => {});
+  }
+
+  // ── Link health ───────────────────────────────────────────
+
+  private handleConnectionState() {
+    const state = this.pc.connectionState;
+    if (this.closed) return;
+
+    if (state === 'connected') {
+      this.stopRecovery();
+      if (this.isOpen) this.options.onLinkChange('connected');
+    } else if (state === 'disconnected' || state === 'failed') {
+      // Never been open: the first attempt failed and is not worth repairing.
+      if (!this.wasOpen) { if (state === 'failed') this.close(); return; }
+      this.startRecovery(state === 'failed');
+    } else if (state === 'closed') {
+      this.close();
+    }
+  }
+
+  private startRecovery(immediately: boolean) {
+    if (this.recovering) return;
+    this.recovering = true;
+    this.options.onLinkChange('reconnecting');
+    this.recoveryTimers.push(setTimeout(() => this.close(), RECOVERY_DEADLINE));
+    if (!this.isInitiator) return;
+
+    const restart = () => {
+      void this.sendOffer(true);
+      this.recoveryTimers.push(setTimeout(restart, RESTART_INTERVAL));
+    };
+    this.recoveryTimers.push(setTimeout(restart, immediately ? 0 : RESTART_DELAY));
+  }
+
+  private stopRecovery() {
+    this.recovering = false;
+    this.recoveryTimers.forEach(clearTimeout);
+    this.recoveryTimers = [];
   }
 
   private setupDataChannel(ch: RTCDataChannel) {
     ch.binaryType = 'arraybuffer';
+    ch.bufferedAmountLowThreshold = DC_LOW_WATER;
 
     ch.onopen = () => {
-      console.log(`✓ DataChannel OPEN with ${this.peerId.slice(0,6)}`);
-      this.flushMessageQueue();
-      this.onOpenCallback?.();
+      this.wasOpen = true;
+      this.options.onLinkChange('connected');
     };
-
     ch.onmessage = (e) => {
-      // A throwing listener must not stop the others from seeing the chunk.
-      this.onDataCallbacks.slice().forEach(cb => {
-        try { cb(e.data); } catch (err) { console.error('DataChannel listener error:', err); }
-      });
+      if (this.listeners.length === 0) this.unread.push(e.data);
+      else this.deliver(e.data);
     };
-
-    ch.onclose = () => {
-      console.log(`DataChannel closed: ${this.peerId.slice(0,6)}`);
-      this.notifyClosed();
-    };
-
-    ch.onerror = (e) => {
-      // A local close() also fires onerror with an abort — that is not a fault.
-      const err = (e as RTCErrorEvent).error;
-      if (err?.name === 'OperationError' || ch.readyState === 'closing' || ch.readyState === 'closed') {
-        console.log(`DataChannel with ${this.peerId.slice(0,6)} shut down: ${err?.message ?? 'closed'}`);
-      } else {
-        console.error(`DataChannel error with ${this.peerId.slice(0,6)}:`, e);
-      }
-      this.notifyClosed();
-    };
+    // onerror is always followed by onclose, which is where cleanup happens.
+    ch.onclose = () => this.close();
   }
 
+  private deliver(data: ChunkData) {
+    // A throwing listener must not stop the others from seeing the chunk.
+    this.listeners.slice().forEach(cb => {
+      try { cb(data); } catch (err) { console.error('DataChannel listener error:', err); }
+    });
+  }
+
+  // ── Public API ────────────────────────────────────────────
+
   public onData(cb: (data: ChunkData) => void) {
-    this.onDataCallbacks.push(cb);
+    this.listeners.push(cb);
+    this.unread.splice(0).forEach(data => this.deliver(data));
   }
 
   public offData(cb: (data: ChunkData) => void) {
-    this.onDataCallbacks = this.onDataCallbacks.filter(c => c !== cb);
+    this.listeners = this.listeners.filter(c => c !== cb);
   }
 
   /** Fires once when this connection can no longer carry data, so in-flight
    *  transfers can fail loudly instead of hanging at a frozen percentage. */
   public onClose(cb: () => void) {
     if (this.closed) { cb(); return; }
-    this.onCloseCallbacks.push(cb);
+    this.closeListeners.push(cb);
   }
 
   public offClose(cb: () => void) {
-    this.onCloseCallbacks = this.onCloseCallbacks.filter(c => c !== cb);
+    this.closeListeners = this.closeListeners.filter(c => c !== cb);
   }
 
-  private notifyClosed() {
-    if (this.closed) return;
-    this.closed = true;
-    const callbacks = this.onCloseCallbacks.slice();
-    this.onCloseCallbacks = [];
-    callbacks.forEach(cb => {
-      try { cb(); } catch (err) { console.error('Close listener error:', err); }
-    });
-  }
-
-  public async handleOffer(offer: RTCSessionDescriptionInit) {
-    await this.peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
-    const answer = await this.peerConnection.createAnswer();
-    await this.peerConnection.setLocalDescription(answer);
-    this.flushIceQueue();
-    socketService.socket?.emit('webrtc_answer', {
-      answer: this.peerConnection.localDescription,
-      to: this.peerId,
-    });
-  }
-
-  public async handleAnswer(answer: RTCSessionDescriptionInit) {
-    await this.peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
-    this.flushIceQueue();
-  }
-
-  public async handleIceCandidate(candidate: RTCIceCandidateInit) {
-    if (!this.peerConnection.remoteDescription) {
-      this.iceCandidateQueue.push(candidate);
-      return;
-    }
+  /** Send a control message. Returns false when the link is already gone. */
+  public sendControl(message: object): boolean {
+    if (!this.isOpen) return false;
     try {
-      await this.peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+      this.dataChannel.send(JSON.stringify(message));
+      return true;
     } catch (e) {
-      console.error('ICE error:', e);
-    }
-  }
-
-  private async flushIceQueue() {
-    while (this.iceCandidateQueue.length > 0) {
-      const c = this.iceCandidateQueue.shift()!;
-      try { await this.peerConnection.addIceCandidate(new RTCIceCandidate(c)); } catch {}
-    }
-  }
-
-  /** send() is overloaded per payload type, so the union needs narrowing. */
-  private rawSend(channel: RTCDataChannel, data: ChunkData) {
-    if (typeof data === 'string') channel.send(data);
-    else channel.send(data);
-  }
-
-  private flushMessageQueue() {
-    while (this.messageQueue.length > 0 && this.dataChannel?.readyState === 'open') {
-      try {
-        const msg = this.messageQueue.shift()!;
-        this.rawSend(this.dataChannel, msg);
-      } catch (e) {
-        console.error('Failed to send queued message:', e);
-      }
-    }
-  }
-
-  public send(data: ChunkData) {
-    if (this.dataChannel?.readyState === 'open') {
-      try {
-        this.rawSend(this.dataChannel, data);
-      } catch (e) {
-        console.error('DataChannel send error:', e);
-      }
-    } else {
-      this.messageQueue.push(data);
+      console.error('DataChannel send error:', e);
+      return false;
     }
   }
 
   public get isOpen(): boolean {
-    return this.dataChannel?.readyState === 'open';
+    return !this.closed && this.dataChannel.readyState === 'open';
   }
 
-  public close(reason = 'Manual') {
-    console.log(`[P2P ${this.peerId.slice(0,6)}] Finalizing Connection (Reason: ${reason})`);
-    this.notifyClosed();
-    try { this.dataChannel?.close(); } catch {}
-    try { this.peerConnection.close(); } catch {}
+  public get isClosed(): boolean {
+    return this.closed;
+  }
+
+  public close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.stopRecovery();
+    this.unread = [];
+    try { this.dataChannel.close(); } catch {}
+    try { this.pc.close(); } catch {}
+    this.closeListeners.splice(0).forEach(cb => {
+      try { cb(); } catch (err) { console.error('Close listener error:', err); }
+    });
   }
 }

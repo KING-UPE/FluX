@@ -8,13 +8,13 @@ interface ConnectionLoaderProps {
 }
 
 const MESSAGES: Record<ConnectionState, { title: string; subtitle: string }> = {
-  waking: {
-    title: "Waking Up Server",
-    subtitle: "The server is sleeping on Render's free tier. Hang tight, this takes about 30-60 seconds..."
-  },
   connecting: {
-    title: "Server is Awake!",
-    subtitle: "Establishing a secure WebSocket connection..."
+    title: "Connecting",
+    subtitle: "Getting your room ready..."
+  },
+  waking: {
+    title: "Waking Up the Server",
+    subtitle: "It goes to sleep when nobody is using Flux. This usually takes a few seconds, at most a minute."
   },
   connected: {
     title: "Connected",
@@ -22,18 +22,13 @@ const MESSAGES: Record<ConnectionState, { title: string; subtitle: string }> = {
   },
   failed: {
     title: "Connection Failed",
-    subtitle: "Could not reach the signaling server. Check your internet connection."
+    subtitle: "Could not reach the Flux server. Check your internet connection and try again."
   }
 };
 
 export default function ConnectionLoader({ state, onRetry }: ConnectionLoaderProps) {
   const { title, subtitle } = MESSAGES[state];
-
-  // Progress simulation for the cold start
-  const progressWidth = state === 'waking' ? 'animate-cold-start-progress' 
-    : state === 'connecting' ? 'w-[85%]' 
-    : state === 'connected' ? 'w-full' 
-    : 'w-[10%]';
+  const progressWidth = state === 'connected' ? 'w-full' : 'animate-cold-start-progress';
 
   return (
     <div className="flex flex-col items-center justify-center min-h-[60vh] text-center px-6">
@@ -79,49 +74,10 @@ export default function ConnectionLoader({ state, onRetry }: ConnectionLoaderPro
         </div>
       )}
 
-      {/* Steps indicator */}
-      {state === 'waking' && (
-        <div className="mt-8 flex items-center gap-6 text-xs text-white/30">
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-neon-blue animate-pulse" />
-            <span>Wake</span>
-          </div>
-          <div className="w-6 h-px bg-white/10" />
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-white/20" />
-            <span>Connect</span>
-          </div>
-          <div className="w-6 h-px bg-white/10" />
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-white/20" />
-            <span>Ready</span>
-          </div>
-        </div>
-      )}
-
-      {state === 'connecting' && (
-        <div className="mt-8 flex items-center gap-6 text-xs text-white/30">
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-green-400" />
-            <span className="text-green-400/60">Wake</span>
-          </div>
-          <div className="w-6 h-px bg-green-400/30" />
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-neon-blue animate-pulse" />
-            <span>Connect</span>
-          </div>
-          <div className="w-6 h-px bg-white/10" />
-          <div className="flex items-center gap-2">
-            <div className="w-1.5 h-1.5 rounded-full bg-white/20" />
-            <span>Ready</span>
-          </div>
-        </div>
-      )}
-
       {/* Retry Button */}
       {state === 'failed' && (
         <button
-          onClick={onRetry}
+          onClick={() => onRetry()}
           className="mt-6 px-6 py-2.5 bg-white/5 border border-white/10 rounded-xl text-white/70 text-sm font-medium hover:bg-white/10 hover:border-white/20 transition-all duration-300"
         >
           Try Again

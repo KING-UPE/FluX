@@ -1,5 +1,5 @@
 {
-  "name": "temp-app",
+  "name": "flux",
   "version": "0.1.0",
   "private": true,
   "scripts": {
@@ -7,15 +7,15 @@
     "dev:all": "concurrently \"npm run dev\" \"cd signaling-server && node index.js --port 3001\"",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "npm test --prefix signaling-server"
   },
   "dependencies": {
-    "next": "16.2.2",
+    "next": "^16.5.3",
     "qrcode.react": "^4.2.0",
-    "react": "19.2.4",
-    "react-dom": "19.2.4",
-    "socket.io-client": "^4.8.3",
-    "jszip": "^3.10.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "socket.io-client": "^4.8.4"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.2.2",
@@ -24,7 +24,7 @@
     "@types/react-dom": "^19",
     "concurrently": "^9.2.1",
     "eslint": "^9",
-    "eslint-config-next": "16.2.2",
+    "eslint-config-next": "^16.5.3",
     "postcss": "^8.5.8",
     "tailwindcss": "^4.2.2",
     "typescript": "^5"
