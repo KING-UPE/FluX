@@ -107,8 +107,11 @@ const jsonLd = {
   },
   author: {
     "@type": "Person",
-    name: "King UPE",
-    url: "https://github.com/KING-UPE",
+    "@id": "https://upendradasanayaka.com/#person",
+    name: "Upendra Dasanayaka",
+    alternateName: "King UPE",
+    url: "https://upendradasanayaka.com",
+    sameAs: ["https://github.com/KING-UPE", "https://www.linkedin.com/in/upendra-dasanayaka/"],
   },
   featureList: [
     "Peer-to-peer file transfer",
