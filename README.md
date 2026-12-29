@@ -12,6 +12,8 @@ beyond what the receiving device can store.
 - **Send to all** — broadcast one selection to every device in the room at once.
 - **Survives network drops** — a transfer pauses and carries on after a short Wi-Fi loss
   or a signaling server restart.
+- **Uses the speed of the local network** — between computers with Chrome or Edge, files
+  from 8 MB travel over up to six connections at once.
 - **Shows the route** — each device card says whether files stay on the same network, go
   over the internet or pass through a relay.
 - **Saves the best way each browser allows** — straight to disk via the File System
@@ -54,7 +56,7 @@ screen awake need HTTPS or `localhost`.
 npm test
 ```
 
-Checks how links are classified, then starts real signaling server processes and tests
+Checks how links are classified and how large files are split up, then starts real signaling server processes and tests
 rooms, codes, reconnects, restarts and malformed input. Needs Node 22.18 or newer.
 
 ## Configuration
@@ -69,6 +71,9 @@ rooms, codes, reconnects, restarts and malformed input. Needs Node 22.18 or newe
 | `FLUX_EMPTY_ROOM_MS` | signaling | How long an empty room keeps its code. Default 10 minutes. |
 
 If you change the site's domain, also update the sitemap line in `public/robots.txt`.
+
+The site also has to answer on `lane1.` to `lane6.` in front of its domain, for the extra
+connections below. Without those addresses everything works, but large files are slower.
 
 ## How it works
 
@@ -85,6 +90,19 @@ If you change the site's domain, also update the sitemap line in `public/robots.
 5. If the direct link drops, ICE is restarted underneath the data channel and the transfer
    continues. After 30 seconds without a link it is reported as failed on both sides.
 
+### Several connections for large files
+
+A browser spends about one processor core per page on WebRTC, and that core is full long
+before a good network is. So Flux opens hidden parts of the page (`public/lane.html`) on
+`lane1.` to `lane6.`. Each gets its own browser process, thanks to the
+`Origin-Agent-Cluster` header, and carries one more connection. They connect through the
+main data channel while the receiver decides, so the signaling server is not involved.
+
+The file is cut into numbered 64 KB blocks that travel over whichever connection has room.
+The receiver puts them in order and confirms them. A connection that delivers nothing for
+two seconds is left out and its blocks are sent again, over the main one if need be.
+Phones, other browsers, relayed links and older versions of Flux use one connection.
+
 A device's id is derived from a secret kept in its tab, so it stays the same across
 reconnects and server restarts and cannot be claimed by another device.
 
@@ -97,6 +115,8 @@ src/lib/socket.ts    Signaling client: rooms, reconnects, device identity
 src/lib/peerManager.ts   One link per device: who offers, retries, who left
 src/lib/webrtc.ts    RTCPeerConnection + data channel wrapper, link recovery
 src/lib/fileTransfer.ts  Transfer protocol: FileSender / FileReceiver
+src/lib/blocks.ts    Numbered blocks: order, confirmation, sending again
+src/lib/lanes.ts     Extra connections in hidden parts of the page (public/lane.*)
 src/lib/iceServers.ts    STUN and TURN servers, also when the TURN list is slow
 src/lib/connectionPath.ts Tells local, internet and relay links apart
 src/lib/zip.ts       Streaming ZIP writer (stored entries, ZIP64)

@@ -1,5 +1,5 @@
 /** Finds the direct route between two devices. Enough for most networks. */
-const STUN_ONLY: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+export const STUN_ONLY: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
 /** How long connecting waits for the relay list before it starts without one. */
 const MAX_WAIT = 5_000;
 /** A slow address lookup can take well over ten seconds and still succeed. */

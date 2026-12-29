@@ -1,5 +1,7 @@
 import { WebRTCConnection, ChunkData, DC_LOW_WATER } from './webrtc';
 import { Crc32, ZipBuilder } from './zip';
+import { ACK_EVERY, BLOCK_SIZE, BlockOrder, BlockSender, unpackBlock } from './blocks';
+import { LANES_FROM_BYTES, LaneGroup, usableLanes, type LaneSignal } from './lanes';
 import {
   FluxFile,
   sanitizePath,
@@ -14,6 +16,8 @@ import {
 const CHUNK_SIZE = 16 * 1024;            // iOS Safari SCTP is unhappy above this
 const READ_SIZE = 2 * 1024 * 1024;       // how much of the file we pull into memory at once
 const HIGH_WATER = 2 * 1024 * 1024;      // pause sending once this much is queued
+const MAIN_QUEUE = 512 * 1024;           // same, while a transfer is split into blocks
+const ACK_INTERVAL = 100;                // how often to confirm blocks when only few arrive
 const ACCEPT_TIMEOUT = 180_000;          // give up if the peer never answers
 const DISK_BATCH = 1024 * 1024;          // group small chunks into one disk write
 const MEMORY_BATCH = 16 * 1024 * 1024;   // hand buffered bytes to a Blob this often
@@ -100,6 +104,16 @@ interface ControlMessage {
   totalSize?: number;
   truncated?: boolean;
   files?: IncomingFileInfo[];
+  /** Extra connections on offer. In 'ready' it also means: send numbered blocks. */
+  lanes?: number;
+  lane?: number;
+  signal?: LaneSignal;
+  /** Place among the numbered blocks, for messages that must stay in step with them. */
+  seq?: number;
+  upTo?: number;
+  arrived?: number;
+  /** Blocks that came over each lane so far, doubles included. */
+  counts?: number[];
 }
 
 function newTransferId(): string {
@@ -174,6 +188,9 @@ export class FileSender {
 
   private dataHandler: ((data: ChunkData) => void) | null = null;
   private closeHandler: (() => void) | null = null;
+  private lanes: LaneGroup | null = null;
+  private blocks: BlockSender | null = null;
+  private onMainRoom = () => this.blocks?.notify();
   private acceptTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(files: FluxFile[], rtc: WebRTCConnection, cb: SenderCallbacks) {
@@ -201,9 +218,21 @@ export class FileSender {
     this.closeHandler = () => this.fail(LINK_LOST);
     this.rtc.onClose(this.closeHandler);
 
+    // A relay is the slow part itself, so more connections would not help there.
+    const lanes = this.totalSize >= LANES_FROM_BYTES && this.rtc.currentPath !== 'relay' ? usableLanes() : 0;
+    if (lanes > 0) {
+      this.lanes = new LaneGroup(lanes, {
+        signal: (lane, signal) => this.rtc.sendControl({ type: 'lane_signal', id: this.id, lane, signal }),
+        open: lane => this.blocks?.addLane(lane),
+        closed: lane => this.blocks?.removeLane(lane),
+        room: () => this.blocks?.notify(),
+      });
+    }
+
     this.rtc.sendControl({
       type: 'transfer_req',
       id: this.id,
+      lanes: lanes || undefined,
       totalFiles: this.files.length,
       totalSize: this.totalSize,
       truncated: this.files.length > MAX_LISTED_FILES,
@@ -246,7 +275,16 @@ export class FileSender {
       this.meter.reset();
       this.meter.push(0);
       this.emit(true);
+      if (msg.lanes && this.lanes) this.useBlocks();
       void this.pump();
+    } else if (msg.type === 'lane_up') {
+      this.lanes?.peerUp(msg.lane ?? -1);
+    } else if (msg.type === 'lane_signal') {
+      if (msg.signal) this.lanes?.handleSignal(msg.lane ?? -1, msg.signal);
+    } else if (msg.type === 'blocks_ack') {
+      if (Array.isArray(msg.counts)) msg.counts.forEach((count, i) => this.countDelivered(i, count));
+      this.blocks?.confirm(msg.upTo ?? -1, msg.arrived);
+      this.emit();
     } else if (msg.type === 'cancel') {
       this.teardown();
       const text = CANCEL_TEXT[msg.reason as CancelReason] ?? CANCEL_TEXT.receiver_cancel;
@@ -254,14 +292,38 @@ export class FileSender {
       else this.cb.onCancelled(text);
     } else if (msg.type === 'transfer_complete_ack') {
       this.phase = 'done';
+      this.totalSent = this.totalSize;
       this.emit(true);
       this.teardown();
       this.cb.onDone();
     }
   }
 
+  /** Lanes connect while the other side decides. Late ones join in as they open. */
+  private useBlocks() {
+    const channel = this.rtc.dataChannel;
+    this.blocks = new BlockSender({
+      isOpen: () => channel.readyState === 'open',
+      hasRoom: () => channel.bufferedAmount < MAIN_QUEUE,
+      send: frame => { if (channel.readyState === 'open') channel.send(frame); },
+    });
+    channel.addEventListener('bufferedamountlow', this.onMainRoom);
+    this.lanes?.openLanes.forEach(lane => this.blocks?.addLane(lane));
+  }
+
+  private countDelivered(index: number, count: number) {
+    const lane = this.lanes?.laneAt(index);
+    if (lane) this.blocks?.delivered(lane, count);
+  }
+
+  private async sendInStep(message: ControlMessage) {
+    const seq = await this.blocks?.takeControlNumber();
+    if (!this.stopped) this.rtc.sendControl({ ...message, seq });
+  }
+
   private async pump() {
     const channel = this.rtc.dataChannel;
+    const chunkSize = this.blocks ? BLOCK_SIZE : CHUNK_SIZE;
 
     try {
       for (let i = 0; i < this.files.length; i++) {
@@ -270,7 +332,7 @@ export class FileSender {
         const { file, path } = this.files[i];
         this.currentName = path;
 
-        this.rtc.sendControl({
+        await this.sendInStep({
           type: 'file_start',
           id: this.id,
           index: i,
@@ -292,6 +354,7 @@ export class FileSender {
             this.fail(`Could not read "${baseName(path)}" — the file may have changed.`);
             return;
           }
+          const start = offset;
           offset += buffer.byteLength;
 
           let pos = 0;
@@ -299,12 +362,18 @@ export class FileSender {
             if (this.stopped) return;
             if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
-            await this.waitForDrain(channel, HIGH_WATER, DC_LOW_WATER);
+            if (this.blocks) await this.blocks.room();
+            else await this.waitForDrain(channel, HIGH_WATER, DC_LOW_WATER);
             if (this.stopped) return;
             if (channel.readyState !== 'open') { this.fail(LINK_LOST); return; }
 
-            const end = Math.min(pos + CHUNK_SIZE, buffer.byteLength);
-            channel.send(buffer.slice(pos, end));
+            const end = Math.min(pos + chunkSize, buffer.byteLength);
+            if (this.blocks) {
+              const source = file.slice(start + pos, start + end);
+              this.blocks.send(buffer.subarray(pos, end), async () => new Uint8Array(await readBlob(source)));
+            } else {
+              channel.send(buffer.slice(pos, end));
+            }
             this.totalQueued += end - pos;
             pos = end;
             this.emit();
@@ -312,14 +381,15 @@ export class FileSender {
         }
 
         if (this.stopped) return;
-        this.rtc.sendControl({ type: 'file_done', id: this.id, index: i });
+        await this.sendInStep({ type: 'file_done', id: this.id, index: i });
       }
 
       if (this.stopped) return;
-      this.rtc.sendControl({ type: 'all_done', id: this.id });
+      await this.sendInStep({ type: 'all_done', id: this.id });
 
       // Up to HIGH_WATER is still queued, which takes a while on a slow link.
-      await this.waitForDrain(channel, 0, 0);
+      if (this.blocks) await this.blocks.settled();
+      else await this.waitForDrain(channel, 0, 0);
       if (this.stopped) return;
 
       // Bytes are out the door, but the receiver may still be zipping or
@@ -368,7 +438,8 @@ export class FileSender {
     this.lastEmit = now;
 
     // The queue also holds a few control messages, so never let the count go back.
-    this.totalSent = Math.max(this.totalSent, this.totalQueued - this.rtc.dataChannel.bufferedAmount);
+    const sent = this.blocks ? this.blocks.confirmedBytes : this.totalQueued - this.rtc.dataChannel.bufferedAmount;
+    this.totalSent = Math.max(this.totalSent, sent);
     while (this.totalSent >= this.shownEnd && this.shownIndex < this.files.length - 1) {
       this.shownEnd += this.files[++this.shownIndex].file.size;
     }
@@ -402,6 +473,9 @@ export class FileSender {
 
   private teardown() {
     this.stopped = true;
+    this.rtc.dataChannel.removeEventListener('bufferedamountlow', this.onMainRoom);
+    this.blocks?.stop();
+    this.lanes?.close();
     if (this.acceptTimer) { clearTimeout(this.acceptTimer); this.acceptTimer = null; }
     if (this.dataHandler) { this.rtc.offData(this.dataHandler); this.dataHandler = null; }
     if (this.closeHandler) { this.rtc.offClose(this.closeHandler); this.closeHandler = null; }
@@ -441,7 +515,7 @@ export class FileReceiver {
   private blobs: Blob[] = [];
 
   // Bytes of the current file that are not written or turned into a Blob yet
-  private chunks: ArrayBuffer[] = [];
+  private chunks: Uint8Array<ArrayBuffer>[] = [];
   private chunkBytes = 0;
 
   private currentName = '';
@@ -461,6 +535,14 @@ export class FileReceiver {
   private lastEmit = 0;
   private queue: Promise<void> = Promise.resolve();
   private destroyed = false;
+
+  // Only while a transfer is split into numbered blocks
+  private lanes: LaneGroup | null = null;
+  private order: BlockOrder<ArrayBuffer | Uint8Array<ArrayBuffer> | string> | null = null;
+  private savedBlock = -1;
+  private laneCounts: number[] = [];
+  private lastAck = '';
+  private ackTimer: ReturnType<typeof setInterval> | undefined;
   private closeHandler: (() => void) | null = null;
 
   constructor(rtc: WebRTCConnection, cb: ReceiverCallbacks) {
@@ -470,21 +552,75 @@ export class FileReceiver {
     this.rtc.onClose(this.closeHandler);
   }
 
-  /** Chunks are chained so writes to disk stay strictly in order. */
   public handleData(data: ChunkData) {
-    if (this.destroyed) return;
+    if (this.destroyed || this.takeLaneSignal(data)) return;
+    if (!this.order || !this.takeBlock(data)) this.enqueue(() => this.processData(data));
+  }
+
+  /** Setting up a lane must not wait for data that is still being saved. */
+  private takeLaneSignal(data: ChunkData): boolean {
+    if (!this.lanes || typeof data !== 'string') return false;
+    try {
+      const msg = JSON.parse(data) as ControlMessage;
+      if (msg.type !== 'lane_signal' || msg.id !== this.activeId || !msg.signal) return false;
+      this.lanes.handleSignal(msg.lane ?? -1, msg.signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Sorts a numbered block in, wherever it came from. False when it has no number. */
+  private takeBlock(data: ChunkData): boolean {
+    const order = this.order;
+    if (!order) return true; // from a lane, after the transfer ended
+    try {
+      let ready;
+      if (typeof data === 'string') {
+        const { id, seq } = JSON.parse(data) as ControlMessage;
+        if (id !== this.activeId || typeof seq !== 'number') return false;
+        ready = order.take(seq, data);
+      } else {
+        const block = unpackBlock(data);
+        ready = order.take(block.seq, block.data);
+      }
+      ready.forEach(({ seq, item }) => this.enqueue(async () => {
+        if (this.order !== order) return; // left over from a transfer that ended
+        await this.processData(item);
+        if (this.order !== order) return;
+        this.savedBlock = seq;
+        if (seq % ACK_EVERY === 0) this.confirmBlocks();
+      }));
+    } catch (e) {
+      if (e instanceof SyntaxError) return true;
+      this.enqueue(() => Promise.reject(e));
+    }
+    return true;
+  }
+
+  private confirmBlocks() {
+    if (!this.order) return;
+    const ack = { type: 'blocks_ack', id: this.activeId, upTo: this.savedBlock, arrived: this.order.complete, counts: this.laneCounts };
+    const text = JSON.stringify(ack);
+    if (text === this.lastAck) return;
+    this.lastAck = text;
+    this.rtc.sendControl(ack);
+  }
+
+  /** Steps are chained so writes to disk stay strictly in order. */
+  private enqueue(step: () => Promise<void>) {
     this.queue = this.queue
-      .then(() => this.processData(data))
+      .then(step)
       // Any failure while saving ends the transfer. Carrying on would hand the
       // user a file with a hole in it and report it as received.
       .catch(e => this.fail(e as Error));
   }
 
-  private async processData(data: ChunkData) {
+  private async processData(data: ChunkData | Uint8Array<ArrayBuffer>) {
     if (this.destroyed) return;
     if (typeof data !== 'string') {
       // Binary before an accept means a stale/unsolicited chunk — drop it.
-      if (this.accepted) await this.writeChunk(data);
+      if (this.accepted) await this.writeChunk(data instanceof Uint8Array ? data : new Uint8Array(data));
       return;
     }
 
@@ -542,6 +678,19 @@ export class FileReceiver {
     };
     this.activeId = this.request.id;
     this.totalSize = this.request.totalSize;
+
+    // Connect the lanes now, so they are ready by the time the user accepts.
+    const lanes = Math.min(Number(msg.lanes) || 0, usableLanes());
+    if (lanes > 0) {
+      const id = this.request.id;
+      this.lanes = new LaneGroup(lanes, {
+        up: lane => this.rtc.sendControl({ type: 'lane_up', id, lane }),
+        signal: (lane, signal) => this.rtc.sendControl({ type: 'lane_signal', id, lane, signal }),
+        data: (lane, frame) => { this.laneCounts[lane]++; this.takeBlock(frame); },
+      });
+      this.laneCounts = Array(lanes).fill(0);
+      this.lanes.start();
+    }
     this.cb.onRequest(this.request);
   }
 
@@ -584,7 +733,11 @@ export class FileReceiver {
     this.meter.push(0);
     this.emit(true);
 
-    this.rtc.sendControl({ type: 'ready', id: this.activeId });
+    if (this.lanes) {
+      this.order = new BlockOrder();
+      this.ackTimer = setInterval(() => this.confirmBlocks(), ACK_INTERVAL);
+    }
+    this.rtc.sendControl({ type: 'ready', id: this.activeId, lanes: this.lanes?.count });
   }
 
   public decline() {
@@ -606,6 +759,7 @@ export class FileReceiver {
   public destroy() {
     this.destroyed = true;
     if (this.closeHandler) { this.rtc.offClose(this.closeHandler); this.closeHandler = null; }
+    this.stopBlocks();
     void this.abortWriting();
   }
 
@@ -705,12 +859,12 @@ export class FileReceiver {
     return await handle.createWritable();
   }
 
-  private async writeChunk(data: ArrayBuffer) {
+  private async writeChunk(data: Uint8Array<ArrayBuffer>) {
     this.receivedSize += data.byteLength;
     this.totalReceived += data.byteLength;
     if (this.receivedSize > this.expectedSize) throw new Error('received more data than announced');
 
-    this.crc?.update(new Uint8Array(data));
+    this.crc?.update(data);
     this.chunks.push(data);
     this.chunkBytes += data.byteLength;
     if (this.chunkBytes >= (this.writer ? DISK_BATCH : MEMORY_BATCH)) await this.flushChunks();
@@ -807,9 +961,20 @@ export class FileReceiver {
     await this.detachWriter()?.abort().catch(() => {});
   }
 
+  private stopBlocks() {
+    clearInterval(this.ackTimer);
+    this.lanes?.close();
+    this.lanes = null;
+    this.order = null;
+    this.savedBlock = -1;
+    this.laneCounts = [];
+    this.lastAck = '';
+  }
+
   /** Reset every per-transfer field. Skipping this made a second transfer
    *  report >100% progress and a nonsense ETA. */
   private resetTransfer() {
+    this.stopBlocks();
     this.request = null;
     this.activeId = null;
     this.accepted = false;
