@@ -275,6 +275,11 @@ export class WebRTCConnection {
     return this.closed;
   }
 
+  /** How the data travels, once that is known. */
+  public get currentPath(): ConnectionPath | null {
+    return this.path;
+  }
+
   public close() {
     if (this.closed) return;
     this.closed = true;
